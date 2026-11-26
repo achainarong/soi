@@ -135,6 +135,26 @@ fn snapped(area: NsRect, snap: Snap) -> NsRect {
 }
 
 impl Platform for MacOs {
+    fn shell_is_idle(&self, shell: u32, name: &str) -> bool {
+        let Some(info) = pid_info::<libc::proc_bsdinfo>(shell, libc::PROC_PIDTBSDINFO) else {
+            return false;
+        };
+        if info.e_tpgid != shell || process_name(shell).as_deref() != Some(name) {
+            return false;
+        }
+        let mut child: libc::pid_t = 0;
+        // SAFETY: one pid_t buffer, with its actual size. A full buffer is
+        // enough to reject the shell; errors also fail closed.
+        let count = unsafe {
+            libc::proc_listchildpids(
+                shell as libc::pid_t,
+                (&mut child as *mut libc::pid_t).cast(),
+                size_of_val(&child) as libc::c_int,
+            )
+        };
+        count == 0
+    }
+
     fn foreground_program(&self, shell: u32) -> Option<String> {
         let foreground = foreground_group(shell)?;
         process_name(foreground)

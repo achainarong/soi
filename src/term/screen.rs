@@ -2295,18 +2295,63 @@ impl Term {
             let url = self.links.get(id as usize - 1)?.clone();
             return Some(Link { start, end, url });
         }
-        let (chars, columns) = self.line_chars(abs)?;
-        let at = columns.iter().rposition(|&c| c <= col)?;
-        let (from, to) = find_url(&chars, at)?;
-        let end_col = columns[to - 1]
-            + if cells[columns[to - 1]].width == Width::Wide {
-                2
-            } else {
-                1
+        // Follow only terminal autowrap, never an explicit newline. Bound
+        // traversal on each side: any longer uninterrupted target will exceed
+        // find_url's byte limit anyway. Include an extra character so a clipped
+        // oversized target cannot be accepted as a shorter one.
+        let mut first = abs;
+        let mut count = 0;
+        while let Some(previous) = self.line(first - 1).filter(|row| row.wrapped) {
+            first -= 1;
+            count += previous
+                .cells
+                .iter()
+                .filter(|cell| cell.width != Width::Spacer)
+                .count();
+            if count > MAX_URL_LEN {
+                break;
+            }
+        }
+        let mut last = abs;
+        count = 0;
+        while self.line(last).is_some_and(|row| row.wrapped) {
+            let Some(next) = self.line(last + 1) else {
+                break;
             };
+            last += 1;
+            count += next
+                .cells
+                .iter()
+                .filter(|cell| cell.width != Width::Spacer)
+                .count();
+            if count > MAX_URL_LEN {
+                break;
+            }
+        }
+        let mut chars = Vec::new();
+        let mut positions = Vec::new();
+        for line in first..=last {
+            for (column, cell) in self.line(line)?.cells.iter().enumerate() {
+                if cell.width != Width::Spacer {
+                    chars.push(cell.ch);
+                    let end = column + if cell.width == Width::Wide { 2 } else { 1 };
+                    positions.push((line, column, end));
+                }
+            }
+        }
+        let at = positions
+            .iter()
+            .position(|&(line, start, end)| line == abs && (start..end).contains(&col))?;
+        let (from, to) = find_url(&chars, at)?;
+        // Link geometry is local to the hovered row, but its target spans
+        // every wrapped segment.
+        let visible: Vec<_> = positions[from..to]
+            .iter()
+            .filter(|&&(line, _, _)| line == abs)
+            .collect();
         Some(Link {
-            start: columns[from],
-            end: end_col,
+            start: visible.first()?.1,
+            end: visible.last()?.2,
             url: chars[from..to].iter().collect(),
         })
     }
@@ -2518,6 +2563,65 @@ mod tests {
             (0, 8, "https://real.target")
         );
         assert_eq!(term.link_at(1, 9), None);
+    }
+
+    #[test]
+    fn wrapped_links_have_the_same_target_on_every_row() {
+        for target in [
+            "https://example.com/a/long/path?query=value",
+            "/Users/me/documents/a-long-file-name.md",
+            "https://example.com/画像/long-path",
+        ] {
+            let term = run(12, 8, &format!("see {target} done"));
+            let mut segments = 0;
+            for row in 0..8 {
+                for col in 0..12 {
+                    if let Some(link) = term.link_at(row, col) {
+                        assert_eq!(link.url, target, "row {row}, col {col}");
+                        assert!(link.start <= col && col < link.end);
+                        assert!(link.end <= 12);
+                        segments += usize::from(col == link.start);
+                    }
+                }
+            }
+            assert!(segments >= 3, "{target}");
+        }
+    }
+
+    #[test]
+    fn link_detection_does_not_join_explicit_newlines() {
+        let term = run(40, 3, "https://example.com/\r\nanother/path");
+        assert_eq!(term.link_at(0, 5).unwrap().url, "https://example.com/");
+        assert!(term.link_at(1, 3).is_none());
+    }
+
+    #[test]
+    fn wrapped_link_detection_survives_scrollback_and_resize() {
+        let target = "https://example.com/long/path/to/document";
+        let mut term = run(12, 2, target);
+        for width in [12, 9, 20] {
+            term.resize(width, 2);
+            let (first, last) = term.line_range();
+            let mut links = 0;
+            for row in first..=last {
+                for col in 0..width {
+                    if let Some(link) = term.link_at(row, col) {
+                        assert_eq!(link.url, target);
+                        links += 1;
+                    }
+                }
+            }
+            assert!(links > 0);
+        }
+    }
+
+    #[test]
+    fn oversized_wrapped_links_are_not_opened_as_truncated_targets() {
+        let text = format!("https://example.com/{}", "a".repeat(MAX_URL_LEN));
+        let term = run(40, 60, &text);
+        for row in 0..53 {
+            assert!(term.link_at(row, 5).is_none(), "row {row}");
+        }
     }
 
     #[test]

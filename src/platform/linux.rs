@@ -85,6 +85,31 @@ fn comm(pid: u32) -> Option<String> {
 }
 
 impl Platform for Linux {
+    fn shell_is_idle(&self, shell: u32, name: &str) -> bool {
+        let Some(fields) = stat_fields(shell) else {
+            return false;
+        };
+        if comm(shell).as_deref() != Some(name)
+            || fields.first().map(String::as_str) != Some("S")
+            || fields.get(5).and_then(|v| v.parse().ok()) != Some(shell)
+        {
+            return false;
+        }
+        let Ok(threads) = std::fs::read_dir(format!("/proc/{shell}/task")) else {
+            return false;
+        };
+        for thread in threads {
+            let Ok(thread) = thread else { return false };
+            let Ok(children) = std::fs::read_to_string(thread.path().join("children")) else {
+                return false;
+            };
+            if !children.trim().is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn foreground_program(&self, shell: u32) -> Option<String> {
         let foreground = foreground_group(shell)?;
         comm(foreground)

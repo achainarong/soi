@@ -309,6 +309,10 @@ pub fn foreground_programs(shell: u32) -> Vec<String> {
 }
 
 impl Pty {
+    pub fn size(&self) -> Result<PtySize, String> {
+        self.master.get_size().map_err(|e| e.to_string())
+    }
+
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());

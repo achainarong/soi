@@ -165,6 +165,7 @@ pub(super) fn install_actions(state: &App) {
         state.window.add_action(&action);
     };
     add_plain("new-workspace", |s| new_terminal_workspace(s, None));
+    add_plain("reload-shells", reload_all_shells);
     add_plain("new-window", |s| {
         new_window(&s.shared, None, true);
     });
@@ -309,6 +310,7 @@ pub(super) fn run_action(state: &App, id: &str) {
         return;
     }
     match id {
+        "reload-shells" => reload_all_shells(state),
         "new-tab" => {
             if let Some(pane) = pane {
                 new_tab(state, &pane, None);
@@ -419,6 +421,89 @@ pub(super) fn run_action(state: &App, id: &str) {
             }
         }
     }
+}
+
+/// Reload live terminals in every open window, not closed saved contexts.
+fn reload_all_shells(state: &App) {
+    let windows = state.shared.windows();
+    if state.shared.shutting_down.get()
+        || windows.iter().any(|window| {
+            window
+                .window
+                .lookup_action("reload-shells")
+                .is_some_and(|a| !a.is_enabled())
+        })
+    {
+        return;
+    }
+    let mut tabs = Vec::new();
+    for window in &windows {
+        if let Some(action) = window
+            .window
+            .lookup_action("reload-shells")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(false);
+        }
+        for pane in window.panes.borrow().values() {
+            tabs.extend(pane.tabs.borrow().iter().map(Rc::downgrade));
+        }
+    }
+    let weak = Rc::downgrade(state);
+    let shared = Rc::downgrade(&state.shared);
+    glib::spawn_future_local(async move {
+        let mut reloaded = 0;
+        let mut skipped = 0;
+        let mut errors = Vec::new();
+        for tab in tabs {
+            if shared.upgrade().is_none_or(|s| s.shutting_down.get()) {
+                break;
+            }
+            let Some(tab) = tab.upgrade() else {
+                skipped += 1;
+                continue;
+            };
+            match tab.terminal.reload_shell().await {
+                Ok(true) => reloaded += 1,
+                Ok(false) => skipped += 1,
+                Err(error) => errors.push(error),
+            }
+        }
+        if let Some(shared) = shared.upgrade() {
+            for window in shared.windows() {
+                if let Some(action) = window
+                    .window
+                    .lookup_action("reload-shells")
+                    .and_downcast::<gio::SimpleAction>()
+                {
+                    action.set_enabled(true);
+                }
+            }
+            if !shared.shutting_down.get()
+                && let Some(state) = weak.upgrade()
+                && !state.closing.get()
+            {
+                let detail = if errors.is_empty() {
+                    "Skipped terminals are busy, still starting, or cannot be safely verified. \
+                     Shell-local state and unflushed history are not preserved."
+                        .to_string()
+                } else {
+                    format!(
+                        "The existing shells were kept for failed launches:\n{}",
+                        errors.join("\n")
+                    )
+                };
+                gtk::AlertDialog::builder()
+                    .message(format!(
+                        "Reloaded {reloaded} shells; skipped {skipped}; failed {}.",
+                        errors.len()
+                    ))
+                    .detail(detail)
+                    .build()
+                    .show(Some(&state.window));
+            }
+        }
+    });
 }
 
 /// Parses an accelerator; `None` for "" (turned off) or nonsense. (GTK

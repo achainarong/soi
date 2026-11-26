@@ -11,6 +11,10 @@ macro_rules! checks {
 }
 
 checks![
+    reload_shells_refresh_environment_across_windows_and_preserve_layout,
+    reload_shells_skip_jobs_agents_and_unverified_prompts,
+    reload_shells_failed_launch_keeps_the_existing_shell,
+    reload_shells_reread_zsh_configuration,
     persistence_corrupt_sessions_preserve_original_files,
     persistence_acknowledges_writes_only_after_completion,
     persistence_pruning_waits_for_a_successful_layout_save,
@@ -76,6 +80,237 @@ checks![
     agents_started_through_a_wrapper_count_as_the_agent,
     skills_commands_and_collections_are_picked_by_clicking,
 ];
+
+fn reload_test_shell(shared: &Rc<Shared>) {
+    fs::write(
+        home_dir().join(".bashrc"),
+        "export SOI_RELOAD_VALUE=$(cat \"$HOME/reload-value\")\nPS1='reload-ready> '\n",
+    )
+    .unwrap();
+    fs::write(home_dir().join("reload-value"), "before").unwrap();
+    let mut settings = shared.settings.borrow_mut();
+    settings.shell = Some("/bin/bash".into());
+    settings.shell_integration = Some(true);
+}
+
+fn reload_test_tab(state: &App) -> Rc<Tab> {
+    let pane = current_pane(state).unwrap();
+    let tab = state.panes.borrow()[&pane].current().unwrap();
+    wait_until(|| {
+        tab.terminal.export(20).contains("reload-ready>")
+            && tab
+                .terminal
+                .pid()
+                .is_some_and(|pid| crate::platform::current().shell_is_idle(pid, "bash"))
+    });
+    tab
+}
+
+fn reload_once(terminal: &TermView) -> Result<bool, String> {
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let terminal = terminal.clone();
+    glib::spawn_future_local(async move {
+        output.replace(Some(terminal.reload_shell().await));
+    });
+    wait_until(|| result.borrow().is_some());
+    result.take().unwrap()
+}
+
+fn reload_shells_refresh_environment_across_windows_and_preserve_layout() {
+    isolated(
+        "reload_shells_refresh_environment_across_windows_and_preserve_layout",
+        || {
+            let (_app, shared) = application();
+            reload_test_shell(&shared);
+            let first = new_window(&shared, None, true);
+            let original = reload_test_tab(&first);
+            let project = home_dir().join("project");
+            fs::create_dir(&project).unwrap();
+            original
+                .terminal
+                .type_ahead("cd \"$HOME/project\"; echo original-output\r");
+            wait_until(|| {
+                original
+                    .terminal
+                    .export(20)
+                    .contains("\r\noriginal-output\r\n")
+            });
+            let pane = current_pane(&first).unwrap();
+            split_pane(&first, &pane, gtk::Orientation::Horizontal);
+            let split = reload_test_tab(&first);
+            let second = new_window(&shared, None, true);
+            let other = reload_test_tab(&second);
+            let tabs = [original.clone(), split.clone(), other.clone()];
+            let old: Vec<_> = tabs.iter().map(|t| t.terminal.pid()).collect();
+            let ids: Vec<_> = tabs.iter().map(|t| t.id).collect();
+            fs::write(home_dir().join("reload-value"), "after").unwrap();
+            first
+                .window
+                .lookup_action("reload-shells")
+                .unwrap()
+                .activate(None);
+            assert!(
+                !first
+                    .window
+                    .lookup_action("reload-shells")
+                    .unwrap()
+                    .is_enabled()
+            );
+            // A repeated shortcut while the operation is pending is a no-op.
+            actions::run_action(&second, "reload-shells");
+            wait_until(|| {
+                first
+                    .window
+                    .lookup_action("reload-shells")
+                    .unwrap()
+                    .is_enabled()
+            });
+            for (tab, pid) in tabs.iter().zip(old) {
+                assert_ne!(tab.terminal.pid(), pid);
+                assert_eq!(shared.tabs.borrow()[&tab.id].upgrade().unwrap().id, tab.id);
+                tab.terminal
+                    .type_ahead("printf 'env-value:%s\\n' \"$SOI_RELOAD_VALUE\"\r");
+                wait_until(|| tab.terminal.export(40).contains("env-value:after"));
+            }
+            assert_eq!(ids, tabs.iter().map(|t| t.id).collect::<Vec<_>>());
+            assert_eq!(first.panes.borrow().len(), 2);
+            assert_eq!(
+                crate::platform::current().process_cwd(original.terminal.pid().unwrap()),
+                Some(project)
+            );
+            assert!(original.terminal.export(60).contains("original-output"));
+            // A second reload must not let the previous reader close the tab.
+            wait_until(|| {
+                crate::platform::current().shell_is_idle(original.terminal.pid().unwrap(), "bash")
+            });
+            assert_eq!(reload_once(&original.terminal), Ok(true));
+            wait_until(|| {
+                original
+                    .terminal
+                    .export(60)
+                    .matches("shell reloaded")
+                    .count()
+                    == 2
+            });
+            original.terminal.type_ahead("echo still-alive\r");
+            wait_until(|| original.terminal.export(60).contains("\r\nstill-alive\r\n"));
+            first.close_confirmed.set(true);
+            second.close_confirmed.set(true);
+            second.window.close();
+            first.window.close();
+        },
+    );
+}
+
+fn reload_shells_skip_jobs_agents_and_unverified_prompts() {
+    isolated(
+        "reload_shells_skip_jobs_agents_and_unverified_prompts",
+        || {
+            let (_app, shared) = application();
+            reload_test_shell(&shared);
+            let state = new_window(&shared, None, true);
+            let tab = reload_test_tab(&state);
+            let pid = tab.terminal.pid();
+            tab.terminal.type_ahead("sleep 60 & echo job-started\r");
+            wait_until(|| tab.terminal.export(30).contains("\r\njob-started\r\n"));
+            assert_eq!(reload_once(&tab.terminal), Ok(false));
+            assert_eq!(tab.terminal.pid(), pid);
+            tab.terminal.type_ahead("kill %1; wait; echo job-ended\r");
+            wait_until(|| tab.terminal.export(30).contains("\r\njob-ended\r\n"));
+            wait_until(|| crate::platform::current().shell_is_idle(pid.unwrap(), "bash"));
+            tab.terminal.type_ahead("sleep 60\r");
+            wait_until(|| tab.terminal.running_program().is_some());
+            assert_eq!(reload_once(&tab.terminal), Ok(false));
+            assert_eq!(tab.terminal.pid(), pid);
+            tab.terminal.type_ahead("\x03");
+            wait_until(|| crate::platform::current().shell_is_idle(pid.unwrap(), "bash"));
+            tab.terminal.type_ahead("read answer\r");
+            wait_until(|| tab.terminal.export(30).contains("read answer"));
+            assert_eq!(
+                reload_once(&tab.terminal),
+                Ok(false),
+                "a builtin is not a prompt"
+            );
+            tab.terminal.type_ahead("\x03");
+            // Direct programs are never treated as shells even if they emit marks.
+            tab.terminal.set_program("agent");
+            assert_eq!(reload_once(&tab.terminal), Ok(false));
+            shared.settings.borrow_mut().shell = Some("/bin/sh".into());
+            let unknown = new_window(&shared, None, true);
+            let terminal = current_terminal(&unknown).unwrap();
+            wait_until(|| terminal.pid().is_some());
+            assert_eq!(reload_once(&terminal), Ok(false));
+            unknown.close_confirmed.set(true);
+            state.close_confirmed.set(true);
+            unknown.window.close();
+            state.window.close();
+        },
+    );
+}
+
+fn reload_shells_failed_launch_keeps_the_existing_shell() {
+    isolated(
+        "reload_shells_failed_launch_keeps_the_existing_shell",
+        || {
+            let (_app, shared) = application();
+            reload_test_shell(&shared);
+            let dir = home_dir().join("bin");
+            fs::create_dir(&dir).unwrap();
+            let bash = dir.join("bash");
+            std::os::unix::fs::symlink("/bin/bash", &bash).unwrap();
+            shared.settings.borrow_mut().shell = Some(bash.to_string_lossy().into_owned());
+            let state = new_window(&shared, None, true);
+            let tab = reload_test_tab(&state);
+            let pid = tab.terminal.pid();
+            fs::remove_file(&bash).unwrap();
+            assert!(reload_once(&tab.terminal).is_err());
+            assert_eq!(tab.terminal.pid(), pid);
+            assert!(tab.terminal.widget().is_sensitive());
+            tab.terminal.type_ahead("echo recovered-shell\r");
+            wait_until(|| tab.terminal.export(30).contains("\r\nrecovered-shell\r\n"));
+            state.window.close();
+        },
+    );
+}
+
+fn reload_shells_reread_zsh_configuration() {
+    isolated("reload_shells_reread_zsh_configuration", || {
+        if !Path::new("/bin/zsh").exists() {
+            println!("zsh check skipped: /bin/zsh is not installed");
+            return;
+        }
+        let (_app, shared) = application();
+        fs::write(home_dir().join("reload-value"), "before").unwrap();
+        fs::write(
+            home_dir().join(".zshrc"),
+            "export SOI_RELOAD_VALUE=$(cat \"$HOME/reload-value\")\nPS1='zsh-ready> '\n",
+        )
+        .unwrap();
+        shared.settings.borrow_mut().shell = Some("/bin/zsh -l".into());
+        let state = new_window(&shared, None, true);
+        let terminal = current_terminal(&state).unwrap();
+        wait_until(|| terminal.export(20).contains("zsh-ready>"));
+        wait_until(|| {
+            terminal
+                .pid()
+                .is_some_and(|pid| crate::platform::current().shell_is_idle(pid, "zsh"))
+        });
+        let pid = terminal.pid();
+        fs::write(home_dir().join("reload-value"), "after").unwrap();
+        assert_eq!(reload_once(&terminal), Ok(true));
+        assert_ne!(terminal.pid(), pid);
+        terminal.type_ahead("printf 'zsh-env:%s\\n' \"$SOI_RELOAD_VALUE\"\r");
+        wait_until(|| terminal.export(30).contains("zsh-env:after"));
+        wait_until(|| crate::platform::current().shell_is_idle(terminal.pid().unwrap(), "zsh"));
+        assert_eq!(
+            reload_once(&terminal),
+            Ok(true),
+            "shell integration survives reload"
+        );
+        state.window.close();
+    });
+}
 
 fn workspace_with_plan(shared: &Rc<Shared>) -> (App, Rc<WorkspaceUi>, PathBuf) {
     let state = new_window(shared, None, true);

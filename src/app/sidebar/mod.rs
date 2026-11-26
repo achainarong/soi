@@ -377,6 +377,7 @@ pub(super) fn sidebar_menu(state: &App, item: Option<Item>) -> gio::Menu {
     general.append(Some("New window"), Some("win.new-window"));
     general.append(Some("Open folder…"), Some("win.open-folder"));
     general.append(Some("New group"), Some("win.new-group"));
+    general.append(Some("Reload All Shells"), Some("win.reload-shells"));
 
     let menu = gio::Menu::new();
     menu.append_section(None, &specific);

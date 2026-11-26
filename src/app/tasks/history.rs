@@ -248,25 +248,137 @@ pub(in crate::app) fn resume_session(state: &App, session: &AgentSession) -> Res
 /// Resumes the agent session a restored tab ran, in the tab's shell, so it
 /// is a shell again once the agent quits. The command is typed ahead; the
 /// shell reads it when it has started.
-pub(in crate::app) fn resume_agent(state: &App, tab: &Tab, session: &SessionMetadata) {
+pub(in crate::app) fn resume_agent(state: &App, tab: &Rc<Tab>, session: &SessionMetadata) {
+    if tab.resume.borrow().as_ref() == Some(session) {
+        return;
+    }
     // Kept until the agent quits, also when it can't start now.
     tab.resume.replace(Some(session.clone()));
     // What it shows is new: save it.
     tab.untouched.set(false);
-    let command = match session.resume_command() {
-        Ok(command) => as_installed(state, command),
-        Err(e) => {
-            crate::log::write(&format!("cannot resume {} session: {e}", session.provider));
-            return;
+    tab.terminal.defer_start_for_resume();
+    let shell = state.shared.settings.borrow().shell_command();
+    RESUMES.with_borrow_mut(|queue| {
+        queue.push(ResumeRequest {
+            shared: Rc::downgrade(&state.shared),
+            tab: Rc::downgrade(tab),
+            session: session.clone(),
+            shell: shell.first().cloned().unwrap_or_else(|| "/bin/sh".into()),
+        });
+    });
+    RESUMING.with(|running| {
+        if !running.replace(true) {
+            glib::spawn_future_local(drain_resumes());
         }
-    };
-    if crate::agents::find_program(&command[0], &agent_path(state)).is_none() {
-        crate::log::write(&format!("cannot resume {}: not installed", command[0]));
-        return;
+    });
+}
+
+struct ResumeRequest {
+    shared: std::rc::Weak<Shared>,
+    tab: std::rc::Weak<Tab>,
+    session: SessionMetadata,
+    shell: String,
+}
+
+thread_local! {
+    // One probe at a time, not one waiting OS thread per restored agent.
+    static RESUMES: RefCell<Vec<ResumeRequest>> = const { RefCell::new(Vec::new()) };
+    static RESUMING: Cell<bool> = const { Cell::new(false) };
+}
+
+async fn drain_resumes() {
+    loop {
+        // Let window construction finish, and service input between resumes.
+        glib::timeout_future(Duration::from_millis(1)).await;
+        let request = RESUMES.with_borrow_mut(|queue| {
+            let index = queue
+                .iter()
+                .position(|request| {
+                    request
+                        .tab
+                        .upgrade()
+                        .is_some_and(|tab| tab.terminal.widget().is_mapped())
+                })
+                .unwrap_or(0);
+            (!queue.is_empty()).then(|| queue.remove(index))
+        });
+        let Some(request) = request else {
+            RESUMING.with(|running| running.set(false));
+            return;
+        };
+        if !resume_is_live(&request) {
+            discard_resume(&request);
+            continue;
+        }
+        let session = request.session.clone();
+        let shell = request.shell.clone();
+        let result = gio::spawn_blocking(move || prepare_resume(&session, &shell)).await;
+        // Cancelling quit must not strand a completed resume.
+        while request
+            .shared
+            .upgrade()
+            .is_some_and(|shared| shared.shutting_down.get())
+            && request
+                .tab
+                .upgrade()
+                .is_some_and(|tab| tab.terminal.widget().root().is_some())
+        {
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        if !resume_is_live(&request) {
+            discard_resume(&request);
+            continue;
+        }
+        let Some(tab) = request.tab.upgrade() else {
+            continue;
+        };
+        match result {
+            Ok(Ok(command)) => tab.terminal.type_ahead(&command),
+            Ok(Err(error)) => crate::log::write(&format!(
+                "cannot resume {}: {error}",
+                request.session.provider
+            )),
+            Err(_) => crate::log::write("agent resume preparation stopped unexpectedly"),
+        }
+        tab.terminal.finish_resume();
     }
-    // IDs are letters, digits, `-` and `_` (see `resume_command`): nothing
-    // the shell would interpret.
-    tab.terminal.type_ahead(&format!("{}\r", command.join(" ")));
+}
+
+fn discard_resume(request: &ResumeRequest) {
+    let Some(tab) = request.tab.upgrade() else {
+        return;
+    };
+    let superseded = RESUMES.with_borrow(|queue| {
+        queue
+            .iter()
+            .any(|next| std::rc::Weak::ptr_eq(&next.tab, &request.tab))
+    });
+    // A report can clear or replace the saved session while its probe runs.
+    // Do not strand that terminal, or release a newer request's startup hold.
+    if !superseded && tab.terminal.widget().root().is_some() {
+        tab.terminal.finish_resume();
+    }
+}
+
+fn resume_is_live(request: &ResumeRequest) -> bool {
+    let (Some(shared), Some(tab)) = (request.shared.upgrade(), request.tab.upgrade()) else {
+        return false;
+    };
+    tab.resume.borrow().as_ref() == Some(&request.session)
+        && window_of(&shared, tab.terminal.widget()).is_some_and(|state| !state.closing.get())
+}
+
+fn prepare_resume(session: &SessionMetadata, shell: &str) -> Result<String, String> {
+    let mut command = session.resume_command()?;
+    let path = crate::agents::agent_path(shell);
+    if crate::agents::find_program(&command[0], &path).is_none() {
+        return Err(format!("{} is not installed", command[0]));
+    }
+    if crate::presets::Compat::of(&command[0], &path).standalone {
+        command.insert(1, "--standalone".into());
+    }
+    // resume_command validates IDs before they can reach a shell.
+    Ok(format!("{}\r", command.join(" ")))
 }
 
 /// `command` with what the tool needs as installed (see `Compat`).

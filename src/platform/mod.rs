@@ -18,6 +18,10 @@ mod macos;
 compile_error!("soi runs on Linux and macOS");
 
 pub trait Platform: Sync {
+    /// Positive verification only: the original shell owns the foreground
+    /// terminal and has no child jobs. Inspection failures are not idle.
+    fn shell_is_idle(&self, shell: u32, name: &str) -> bool;
+
     /// The program in the foreground of a shell's terminal, or `None` when
     /// the shell itself is in the foreground (waiting at its prompt).
     fn foreground_program(&self, shell: u32) -> Option<String>;

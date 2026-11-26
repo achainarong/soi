@@ -42,11 +42,19 @@ pub fn find_url(chars: &[char], at: usize) -> Option<(usize, usize)> {
         end += 1;
     }
     // The URL begins at a scheme somewhere in the word, e.g. "(https://…".
+    // Bare absolute paths must start the word (apart from opening punctuation),
+    // so an unsupported URI such as ssh://host/path isn't treated as a file.
     let word: String = chars[start..end].iter().collect();
-    let (byte_offset, scheme) = SCHEMES
+    let (byte_offset, prefix_len) = SCHEMES
         .iter()
         .filter_map(|scheme| word.find(scheme).map(|i| (i, scheme)))
-        .min_by_key(|(i, _)| *i)?;
+        .min_by_key(|(i, _)| *i)
+        .map(|(i, scheme)| (i, scheme.chars().count()))
+        .or_else(|| {
+            let path = word.trim_start_matches(['(', '[', '\'']);
+            (path.starts_with('/') && !path.starts_with("//"))
+                .then_some((word.len() - path.len(), 1))
+        })?;
     let url_start = start + word[..byte_offset].chars().count();
 
     // Leave out punctuation that ends a sentence, and closing brackets
@@ -78,13 +86,34 @@ pub fn find_url(chars: &[char], at: usize) -> Option<(usize, usize)> {
             _ => break,
         }
     }
-    let long_enough = url_end - url_start > scheme.chars().count();
+    let long_enough = url_end - url_start > prefix_len;
     let fits = chars[url_start..url_end]
         .iter()
         .map(|c| c.len_utf8())
         .sum::<usize>()
         <= MAX_URL_LEN;
     (long_enough && fits && (url_start..url_end).contains(&at)).then_some((url_start, url_end))
+}
+
+/// Normalizes absolute paths, then validates the exact URI passed to the
+/// system launcher. Conversion escapes spaces, percent signs and URI delimiters
+/// in filenames instead of interpreting them as part of a URI.
+pub fn resolve(target: &str) -> Result<String, &'static str> {
+    if target.len() > MAX_URL_LEN || target.chars().any(char::is_control) {
+        return Err("the link contains invalid characters");
+    }
+    let uri = if target.starts_with('/') {
+        if target.starts_with("//") {
+            return Err("file links to other machines are not opened");
+        }
+        gtk::glib::filename_to_uri(target, None)
+            .map_err(|_| "malformed file path")?
+            .to_string()
+    } else {
+        target.to_owned()
+    };
+    check(&uri)?;
+    Ok(uri)
 }
 
 /// Whether a link may be opened; the error says why not.
@@ -193,6 +222,58 @@ mod tests {
         assert_eq!(url_in(text, 45).as_deref(), Some("http://x.io/p?q=1"));
         assert_eq!(url_in("plain words", 3), None);
         assert_eq!(url_in("https://", 2), None, "a scheme alone is no link");
+    }
+
+    #[test]
+    fn finds_absolute_paths_without_mistaking_other_schemes_for_files() {
+        assert_eq!(
+            url_in("see (/Users/me/docs/notes.md)", 12).as_deref(),
+            Some("/Users/me/docs/notes.md")
+        );
+        assert_eq!(
+            url_in("/Users/me/image.png", 8).as_deref(),
+            Some("/Users/me/image.png")
+        );
+        for text in [
+            "ssh://host/path",
+            "//host/path",
+            "relative/file.md",
+            "word/path",
+        ] {
+            assert!(url_in(text, text.len() - 2).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn resolves_documents_and_images_with_reserved_characters() {
+        let dir = std::env::temp_dir().join(format!("soi-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["notes.md", "image.png", "report.pdf", "a b-ü%23#?.txt"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "test").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let uri = resolve(path.to_str().unwrap()).unwrap();
+            assert!(uri.starts_with("file:///"), "{uri}");
+            let (_, encoded) = uri.split_once("file://").unwrap();
+            assert_eq!(percent_decode(encoded).unwrap(), path.to_str().unwrap());
+            assert_eq!(resolve(&uri).unwrap(), uri);
+        }
+        assert!(resolve(dir.join("missing.md").to_str().unwrap()).is_err());
+        let executable = dir.join("executable");
+        std::fs::write(&executable, "test").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(resolve(executable.to_str().unwrap()).is_err());
+        let launcher = dir.join("run.command");
+        std::fs::write(&launcher, "test").unwrap();
+        assert!(resolve(launcher.to_str().unwrap()).is_err());
+        assert!(resolve("//host/path").is_err());
+        assert!(resolve("/bad\npath").is_err());
+        assert!(resolve("javascript:alert(1)").is_err());
+        assert_eq!(
+            resolve("https://example.com").unwrap(),
+            "https://example.com"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

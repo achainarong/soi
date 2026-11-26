@@ -273,13 +273,22 @@ pub(in crate::app) fn restore_output_with(
             Ok(saved) => {
                 tab.terminal.widget().set_tooltip_text(None);
                 if let Some(saved) = saved {
-                    tab.terminal.restore(&saved);
+                    let shared_ref = Rc::downgrade(&shared);
+                    drop(shared);
+                    drop(tab);
+                    drop(window);
+                    if !replay_saved_output(&shared_ref, &weak, &saved).await {
+                        return;
+                    }
+                    let Some(tab) = weak.upgrade() else { return };
                     tab.terminal.restore("\x1b[2m── restored ──\x1b[0m\r\n");
+                    session::scrollback::allow_save(tab.id);
+                    tab.terminal.finish_restore();
                 } else {
                     tab.untouched.set(false);
+                    session::scrollback::allow_save(tab.id);
+                    tab.terminal.finish_restore();
                 }
-                session::scrollback::allow_save(tab.id);
-                tab.terminal.finish_restore();
             }
             Err(error) => {
                 tab.terminal.widget().set_tooltip_text(Some(&error));
@@ -305,6 +314,41 @@ pub(in crate::app) fn restore_output_with(
             }
         }
     });
+}
+
+async fn replay_saved_output(
+    shared: &std::rc::Weak<Shared>,
+    tab: &std::rc::Weak<Tab>,
+    saved: &str,
+) -> bool {
+    let mut offset = 0;
+    loop {
+        // Do not retain a tab or window across yields: closing it must release
+        // its terminal even when there is megabytes of output left to replay.
+        let paused = {
+            let (Some(shared), Some(tab)) = (shared.upgrade(), tab.upgrade()) else {
+                return false;
+            };
+            if tab.terminal.widget().root().is_none() {
+                return false;
+            }
+            if shared.shutting_down.get() {
+                true
+            } else {
+                if offset == saved.len() {
+                    return true;
+                }
+                offset += tab.terminal.restore_chunk(&saved[offset..]);
+                false
+            }
+        };
+        glib::timeout_future(std::time::Duration::from_millis(if paused {
+            20
+        } else {
+            1
+        }))
+        .await;
+    }
 }
 
 /// How long a tab waits for a shell's titles to settle before showing one.

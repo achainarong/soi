@@ -70,6 +70,18 @@ const BLINK_INTERVAL: Duration = Duration::from_millis(600);
 /// GTK's own text fields, so an idle terminal doesn't redraw all the time.
 const BLINK_FOR: Duration = Duration::from_secs(15);
 
+fn spawn_permits() -> (async_channel::Sender<()>, async_channel::Receiver<()>) {
+    thread_local! {
+        static PERMITS: (async_channel::Sender<()>, async_channel::Receiver<()>) = {
+            let (send, receive) = async_channel::bounded(2);
+            let _ = send.try_send(());
+            let _ = send.try_send(());
+            (send, receive)
+        };
+    }
+    PERMITS.with(Clone::clone)
+}
+
 /// Textures are a second copy of the pixels, independently of the
 /// graphics store (on the GPU once drawn).
 const MAX_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
@@ -168,6 +180,7 @@ struct Look {
     baseline: f64,
 }
 
+#[derive(Clone)]
 struct SpawnRequest {
     argv: Vec<String>,
     cwd: PathBuf,
@@ -207,7 +220,13 @@ struct Inner {
     /// The shell starts once the widget has a size, so programs see the
     /// real terminal size from the beginning.
     spawn: RefCell<Option<SpawnRequest>>,
+    launch: SpawnRequest,
+    reloading: Cell<bool>,
+    process_generation: Cell<u64>,
+    starting: Cell<bool>,
+    pending_input: RefCell<Vec<u8>>,
     restore_pending: Cell<bool>,
+    resume_pending: Cell<bool>,
     deferred_size: Cell<Option<(i32, i32)>>,
     look: RefCell<Look>,
     shaped: RefCell<Shaped>,
@@ -263,6 +282,8 @@ struct Inner {
     captured_input: RefCell<Option<Rc<RefCell<Vec<u8>>>>>,
     #[cfg(feature = "gui-tests")]
     captured_links: RefCell<Option<Rc<RefCell<Vec<String>>>>>,
+    #[cfg(feature = "gui-tests")]
+    spawn_delay: Cell<Duration>,
 }
 
 #[derive(Clone)]
@@ -291,19 +312,26 @@ impl TermView {
             ("TERM".into(), "xterm-256color".into()),
             ("COLORTERM".into(), "truecolor".into()),
         ]);
+        let launch = SpawnRequest {
+            argv,
+            cwd: cwd.to_path_buf(),
+            env,
+            input: String::new(),
+        };
         let inner = Rc::new(Inner {
             area: area.downgrade(),
             term: RefCell::new(Term::new(80, 24, scrollback)),
             feeder: RefCell::default(),
             pty: RefCell::default(),
             program: RefCell::default(),
-            spawn: RefCell::new(Some(SpawnRequest {
-                argv,
-                cwd: cwd.to_path_buf(),
-                env,
-                input: String::new(),
-            })),
+            spawn: RefCell::new(Some(launch.clone())),
+            launch,
+            reloading: Cell::new(false),
+            process_generation: Cell::new(0),
+            starting: Cell::new(false),
+            pending_input: RefCell::default(),
             restore_pending: Cell::new(false),
+            resume_pending: Cell::new(false),
             deferred_size: Cell::new(None),
             look: RefCell::new(make_look(&area, theme)),
             shaped: RefCell::default(),
@@ -345,6 +373,8 @@ impl TermView {
             captured_input: RefCell::default(),
             #[cfg(feature = "gui-tests")]
             captured_links: RefCell::default(),
+            #[cfg(feature = "gui-tests")]
+            spawn_delay: Cell::new(Duration::ZERO),
         });
         inner.apply_look_to_term();
         install_handlers(&area, &inner);
@@ -361,6 +391,16 @@ impl TermView {
         self.area.upcast_ref()
     }
 
+    #[cfg(feature = "gui-tests")]
+    pub fn set_spawn_delay_for_test(&self, delay: Duration) {
+        self.inner.spawn_delay.set(delay);
+    }
+
+    #[cfg(feature = "gui-tests")]
+    pub fn spawn_pending_for_test(&self) -> bool {
+        self.inner.starting.get()
+    }
+
     /// Intercepts user input in GUI checks instead of writing into a shell.
     #[cfg(feature = "gui-tests")]
     pub fn capture_input_for_test(&self) -> Rc<RefCell<Vec<u8>>> {
@@ -372,6 +412,7 @@ impl TermView {
     /// Exercises the production pointer paths without launching a browser.
     /// Native modifier-to-GDK translation is a separate platform check.
     #[cfg(feature = "gui-tests")]
+    #[allow(clippy::unwrap_used, reason = "GUI test fixture setup must succeed")]
     pub fn check_link_gestures_for_test(&self) {
         use gdk::ModifierType as M;
         let inner = &self.inner;
@@ -466,6 +507,26 @@ impl TermView {
         if crate::platform::current().cmd_shortcuts() {
             assert!(!inner.pointer_pressed(1, 1, x, y, M::CONTROL_MASK));
         }
+        let dir = std::env::temp_dir().join(format!("soi-link-click-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["notes.md", "image with spaces.png"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "test").unwrap();
+            let uri = links::resolve(path.to_str().unwrap()).unwrap();
+            for target in [path.to_str().unwrap(), uri.as_str()] {
+                reset(&format!("\x1b]8;;{target}\x1b\\read file\x1b]8;;\x1b\\"));
+                assert!(!inner.pointer_pressed(1, 1, x, y, M::empty()));
+                assert!(
+                    opened.borrow().is_empty(),
+                    "plain clicks must not open files"
+                );
+                inner.pointer_released(1, x, y, M::empty());
+                assert!(inner.pointer_pressed(1, 1, x, y, modifier));
+                assert_eq!(opened.borrow().as_slice(), std::slice::from_ref(&uri));
+                inner.pointer_released(1, x, y, M::empty());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
         reset("\x1b]8;;ssh://untrusted.example\x1b\\blocked link\x1b]8;;\x1b\\");
         assert!(inner.pointer_pressed(1, 1, x, y, modifier));
         assert!(opened.borrow().is_empty());
@@ -492,6 +553,96 @@ impl TermView {
     pub fn running_program(&self) -> Option<String> {
         let pid = self.pid()?;
         pty::foreground_program(pid).or_else(|| self.inner.program.borrow().clone())
+    }
+
+    /// Replace a positively verified idle shell, never by typing a command.
+    /// False means skipped. A failed launch leaves the existing PTY intact.
+    pub async fn reload_shell(&self) -> Result<bool, String> {
+        let inner = &self.inner;
+        if !self.reloadable_prompt() {
+            return Ok(false);
+        }
+        let Some(pid) = self.pid() else {
+            return Ok(false);
+        };
+        let request = inner.launch.clone();
+        let Some(program) = request.argv.first() else {
+            return Ok(false);
+        };
+        let name = Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        // These shells provide prompt/command marks. Unknown shells and
+        // disabled integration must not be mistaken for an idle prompt.
+        if !matches!(name.as_str(), "zsh" | "bash" | "fish") {
+            return Ok(false);
+        }
+        let size = match inner.pty.borrow().as_ref() {
+            Some(pty) => pty.size()?,
+            None => return Ok(false),
+        };
+        inner.reloading.set(true);
+        let generation = inner.process_generation.get();
+        let result = gio::spawn_blocking(move || -> Result<_, String> {
+            let platform = crate::platform::current();
+            if !platform.shell_is_idle(pid, &name) {
+                return Ok(None);
+            }
+            let Some(cwd) = platform.process_cwd(pid) else {
+                return Ok(None);
+            };
+            let env: Vec<_> = request
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            let replacement = pty::spawn(&request.argv, &cwd, &env, size)?;
+            // Process creation may take time; never rely on the earlier probe.
+            if !platform.shell_is_idle(pid, &name) {
+                return Ok(None);
+            }
+            Ok(Some(replacement))
+        })
+        .await
+        .unwrap_or_else(|_| Err("shell reload worker stopped unexpectedly".into()));
+        inner.reloading.set(false);
+        let replacement = result?;
+        let Some(replacement) = replacement else {
+            return Ok(false);
+        };
+        if self.area.root().is_none()
+            || self.pid() != Some(pid)
+            || inner.process_generation.get() != generation
+            || !self.reloadable_prompt()
+        {
+            return Ok(false);
+        }
+        // started() invalidates old output and exit callbacks before dropping
+        // the old PTY. Keep the existing grid and scrollback.
+        inner.feeder.replace(Feeder::default());
+        inner.on_output(
+            b"\r\n\x1b[0m\xe2\x94\x80\xe2\x94\x80 shell reloaded \xe2\x94\x80\xe2\x94\x80\r\n",
+        );
+        inner.started(Ok(replacement), "shell");
+        Ok(true)
+    }
+
+    fn reloadable_prompt(&self) -> bool {
+        let inner = &self.inner;
+        !inner.reloading.get()
+            && !inner.starting.get()
+            && !inner.exited.get()
+            && !inner.restore_pending.get()
+            && !inner.resume_pending.get()
+            && inner.program.borrow().is_none()
+            && inner
+                .term
+                .borrow()
+                .commands()
+                .next_back()
+                .is_some_and(|c| c.output.is_none() || c.end.is_some())
     }
 
     /// Every program in the foreground, the leading one first: also those a
@@ -731,6 +882,29 @@ impl TermView {
         term.take_colors();
     }
 
+    /// Replay a bounded amount, preserving UTF-8 boundaries. The caller yields
+    /// between chunks; Feeder retains escape-sequence state across them.
+    pub fn restore_chunk(&self, saved: &str) -> usize {
+        let mut end = saved.len().min(8 * 1024);
+        while !saved.is_char_boundary(end) {
+            end -= 1;
+        }
+        let started = Instant::now();
+        self.restore(&saved[..end]);
+        crate::log::if_slow("saved output replay chunk", started);
+        end
+    }
+
+    pub fn defer_start_for_resume(&self) {
+        self.inner.resume_pending.set(true);
+        self.area.set_sensitive(false);
+    }
+
+    pub fn finish_resume(&self) {
+        self.inner.resume_pending.set(false);
+        self.finish_restore_if_ready();
+    }
+
     /// Do not launch the shell until asynchronous restoration has completed.
     pub fn defer_start_for_restore(&self) {
         self.inner.restore_pending.set(true);
@@ -739,6 +913,13 @@ impl TermView {
 
     pub fn finish_restore(&self) {
         self.inner.restore_pending.set(false);
+        self.finish_restore_if_ready();
+    }
+
+    fn finish_restore_if_ready(&self) {
+        if self.inner.restore_pending.get() || self.inner.resume_pending.get() {
+            return;
+        }
         self.area.set_sensitive(true);
         if let Some((width, height)) = self.inner.deferred_size.take() {
             self.inner.relayout(width, height);
@@ -1241,13 +1422,30 @@ impl Inner {
 
     /// Input for the program, from the user or on their behalf.
     fn write(&self, bytes: &[u8]) {
+        if self.reloading.get() {
+            if let Some(area) = self.area() {
+                area.error_bell();
+            }
+            return;
+        }
         self.last_input.set(Some(Instant::now()));
         #[cfg(feature = "gui-tests")]
         if let Some(captured) = self.captured_input.borrow().as_ref() {
             captured.borrow_mut().extend_from_slice(bytes);
             return;
         }
-        self.respond(bytes);
+        if self.starting.get() {
+            let mut pending = self.pending_input.borrow_mut();
+            // Same bound as the PTY input queue. Never grow without limit if
+            // process creation is slow.
+            if bytes.len() <= (4 * 1024 * 1024usize).saturating_sub(pending.len()) {
+                pending.extend_from_slice(bytes);
+            } else if let Some(area) = self.area() {
+                area.error_bell();
+            }
+        } else {
+            self.respond(bytes);
+        }
     }
 
     /// Bytes for the program that it asked for (query answers).
@@ -1547,8 +1745,8 @@ impl Inner {
         if width <= 0 || height <= 0 {
             return;
         }
-        if self.restore_pending.get() {
-            self.deferred_size.set(Some((width, height)));
+        self.deferred_size.set(Some((width, height)));
+        if self.restore_pending.get() || self.resume_pending.get() {
             return;
         }
         let (cell_w, cell_h) = {
@@ -1576,21 +1774,82 @@ impl Inner {
     }
 
     fn start(self: &Rc<Self>, request: SpawnRequest, size: PtySize) {
-        let env: Vec<(&str, &str)> = request
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        match pty::spawn(&request.argv, &request.cwd, &env, size) {
+        self.starting.set(true);
+        self.pending_input
+            .borrow_mut()
+            .extend_from_slice(request.input.as_bytes());
+        #[cfg(feature = "gui-tests")]
+        let delay = self.spawn_delay.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            // Bound process-creation workers even when many hidden tabs resume.
+            let permits = spawn_permits();
+            let Ok(()) = permits.1.recv().await else {
+                return;
+            };
+            let live = weak.upgrade().is_some_and(|inner| {
+                let live = inner.area().is_some_and(|area| area.root().is_some());
+                if !live {
+                    inner.starting.set(false);
+                    inner.pending_input.borrow_mut().clear();
+                }
+                live
+            });
+            if !live {
+                let _ = permits.0.try_send(());
+                return;
+            }
+            let program = request.argv.first().cloned().unwrap_or_default();
+            let result = gio::spawn_blocking(move || {
+                #[cfg(feature = "gui-tests")]
+                std::thread::sleep(delay);
+                let env: Vec<(&str, &str)> = request
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                pty::spawn(&request.argv, &request.cwd, &env, size)
+            })
+            .await;
+            let _ = permits.0.try_send(());
+            let Some(inner) = weak.upgrade() else { return };
+            inner.starting.set(false);
+            if inner.area().is_none_or(|area| area.root().is_none()) {
+                inner.pending_input.borrow_mut().clear();
+                return; // Dropping a late PTY terminates and reaps its child.
+            }
+            let result =
+                result.unwrap_or_else(|_| Err("process launcher stopped unexpectedly".into()));
+            inner.started(result, &program);
+        });
+    }
+
+    fn started(
+        self: &Rc<Self>,
+        result: Result<(Pty, async_channel::Receiver<Event>), String>,
+        program: &str,
+    ) {
+        match result {
             Ok((pty, events)) => {
+                let generation = self.process_generation.get().wrapping_add(1);
+                self.process_generation.set(generation);
+                self.exited.set(false);
                 self.pty.replace(Some(pty));
-                if !request.input.is_empty() {
-                    self.write(request.input.as_bytes());
+                // Layout may have changed while the worker was spawning.
+                if let Some((width, height)) = self.deferred_size.get() {
+                    self.relayout(width, height);
+                }
+                let input = self.pending_input.take();
+                if !input.is_empty() {
+                    self.write(&input);
                 }
                 let weak = Rc::downgrade(self);
                 glib::spawn_future_local(async move {
                     while let Ok(first) = events.recv().await {
                         let Some(inner) = weak.upgrade() else { break };
+                        if inner.process_generation.get() != generation {
+                            break;
+                        }
                         // Take everything that has arrived meanwhile in one go:
                         // big outputs arrive in many small reads.
                         let mut output = Vec::new();
@@ -1627,9 +1886,9 @@ impl Inner {
                 });
             }
             Err(err) => {
+                self.pending_input.borrow_mut().clear();
                 self.exited.set(true);
                 // Only the program: arguments such as an agent's brief span lines.
-                let program = request.argv.first().map_or("", String::as_str);
                 let message = format!(
                     "soi: could not start {program}: {}\r\n",
                     err.replace('\n', "\r\n")
@@ -1827,15 +2086,15 @@ impl Inner {
     /// Opens a link if it's safe, else says why not in the tooltip.
     fn open_url(&self, url: &str) {
         let Some(area) = self.area() else { return };
-        match links::check(url) {
-            Ok(()) => {
+        match links::resolve(url) {
+            Ok(uri) => {
                 #[cfg(feature = "gui-tests")]
                 if let Some(captured) = self.captured_links.borrow().as_ref() {
-                    captured.borrow_mut().push(url.to_string());
+                    captured.borrow_mut().push(uri);
                     return;
                 }
                 let window = area.root().and_downcast::<gtk::Window>();
-                gtk::UriLauncher::new(url).launch(
+                gtk::UriLauncher::new(&uri).launch(
                     window.as_ref(),
                     gio::Cancellable::NONE,
                     |result| {

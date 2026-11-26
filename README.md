@@ -129,6 +129,15 @@ For Ubuntu on WSL, see [WSL Ubuntu](#wsl-ubuntu).
   long it waited for you.
   See [Agents](#agents).
 - **Rebindable shortcuts** in Settings ▸ Shortcuts.
+- **Reload All Shells** in the sidebar's right-click menu refreshes shell
+  startup configuration (such as `.zshrc`) across all open windows, without
+  restarting Soi. Tabs, splits, working directories and existing output stay.
+  Only verified idle bash, zsh and fish prompts are reloaded; active commands,
+  background jobs, agents and shells without prompt integration are skipped.
+  Shell-local state, partially typed commands and unflushed history are lost.
+  Startup files run as on a new terminal, with the original shell arguments;
+  this does not refresh Soi's own environment or already-running programs.
+  An optional shortcut can be assigned in Settings ▸ Shortcuts.
 - **Task workspaces**: create an isolated Git worktree and branch with a ticket
   (description, acceptance criteria, checklist, issue link), write its Markdown
   plan inside Soi, hand the brief to an agent, and track task review status.

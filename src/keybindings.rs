@@ -355,6 +355,7 @@ pub const BINDINGS: &[Binding] = &[
         "",
         "<Control><Alt>Down",
     ),
+    bind("Terminal", "reload-shells", "Reload All Shells", "", ""),
     bind("Terminal", "copy", "Copy", "<Shift><Control>c", "<Meta>c"),
     bind("Terminal", "cut", "Cut", "<Shift><Control>x", "<Meta>x"),
     bind("Terminal", "paste", "Paste", "<Shift><Control>v", "<Meta>v"),
