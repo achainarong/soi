@@ -265,7 +265,7 @@ fn ranked(query: &str, choices: &[Choice]) -> Vec<usize> {
 /// How well `text` matches `query`, ignoring case: a prefix beats a word
 /// start, which beats anywhere inside, which beats the letters in order
 /// with gaps ("tf2" finds "Test Feature 2"). `None`: no match.
-fn score(query: &str, text: &str) -> Option<u32> {
+pub(super) fn score(query: &str, text: &str) -> Option<u32> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Some(1);

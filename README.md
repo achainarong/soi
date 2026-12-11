@@ -93,6 +93,9 @@ For Ubuntu on WSL, see [WSL Ubuntu](#wsl-ubuntu).
   chafa) and **copying from programs**
   (OSC 52: Neovim, tmux, also over SSH; programs can't read the clipboard).
 - **Clickable links** (Cmd+click on macOS, Ctrl+click on Linux), with the real target shown first.
+- **Drop files and folders** from Finder or a file manager into a terminal
+  to insert their absolute, shell-quoted paths. Multiple items are supported;
+  dropping does not press Enter or broadcast to other panes.
 - **Browse mode**: move through the output with vim keys, search, select and
   copy, jump between commands.
 - **Knows your commands** when the shell marks them (OSC 133): fish does on
@@ -127,6 +130,14 @@ For Ubuntu on WSL, see [WSL Ubuntu](#wsl-ubuntu).
   An agent that asks shows its question in the panel, with a box to
   answer it from there, and each agent shows how long it worked and how
   long it waited for you.
+  Right-click an agent to **Mark inactive** or **Reactivate** it. The
+  **Active sessions / Inactive sessions / All sessions** filter is separate
+  from activity and task status; inactive sessions keep running, and the
+  manual flag survives restarts. **Stop agent…** asks before sending a
+  termination signal and keeps the terminal pane and output open. A directly
+  launched agent is replaced by the configured shell after it exits; an
+  agent started in a shell returns to that shell. Agents that ignore the
+  signal may need to be stopped manually.
   See [Agents](#agents).
 - **Rebindable shortcuts** in Settings ▸ Shortcuts.
 - **Reload All Shells** in the sidebar's right-click menu refreshes shell
@@ -439,6 +450,7 @@ first and can't move soi's windows; add soi to its ignored apps (Rectangle:
 | `Ctrl+PgUp/PgDn` | Previous / next workspace within the current group |
 | `Ctrl+Shift+PgUp/PgDn` | Previous / next group, back to the workspace you were on there |
 | `F2` | Rename workspace |
+| `Ctrl+Shift+S` | Show / hide the workspace sidebar (`Cmd+B` on a Mac; kept after a restart) |
 | `Ctrl+Shift+P` | Quick switcher: type to go to any workspace or agent |
 | `Ctrl+Shift+N` | New window |
 | `Alt+F10` | Window fills the screen (not fullscreen), and back |

@@ -369,16 +369,40 @@ fn resume_is_live(request: &ResumeRequest) -> bool {
 }
 
 fn prepare_resume(session: &SessionMetadata, shell: &str) -> Result<String, String> {
-    let mut command = session.resume_command()?;
     let path = crate::agents::agent_path(shell);
-    if crate::agents::find_program(&command[0], &path).is_none() {
-        return Err(format!("{} is not installed", command[0]));
-    }
-    if crate::presets::Compat::of(&command[0], &path).standalone {
+    prepare_resume_on_path(session, &path)
+}
+
+fn prepare_resume_on_path(session: &SessionMetadata, path: &str) -> Result<String, String> {
+    let mut command = session.resume_command()?;
+    let executable = crate::agents::find_program(&command[0], path)
+        .ok_or_else(|| format!("cannot find {} on Soi's startup PATH", command[0]))?;
+    let executable = executable
+        .to_str()
+        .filter(|_| executable.is_absolute())
+        .ok_or("The agent executable must have an absolute UTF-8 path.")?;
+    if crate::presets::Compat::of(&command[0], path).standalone {
         command.insert(1, "--standalone".into());
     }
-    // resume_command validates IDs before they can reach a shell.
-    Ok(format!("{}\r", command.join(" ")))
+    // The interactive shell may reset PATH while starting. Use the executable
+    // we actually found, and give it the same PATH used to discover its tools.
+    command[0] = executable.to_string();
+    let words = command
+        .iter()
+        .map(|word| quote_resume_word(word))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!(
+        "/usr/bin/env PATH={} {}\r",
+        quote_resume_word(path)?,
+        words.join(" ")
+    ))
+}
+
+fn quote_resume_word(word: &str) -> Result<String, String> {
+    if word.chars().any(char::is_control) {
+        return Err("Agent resume paths and arguments must not contain control characters.".into());
+    }
+    Ok(format!("'{}'", word.replace('\'', "'\\''")))
 }
 
 /// `command` with what the tool needs as installed (see `Compat`).
@@ -457,4 +481,125 @@ pub(in crate::app) fn bookmark(state: &App) {
         );
     });
     dialog.present();
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    struct Tools(PathBuf);
+
+    impl Tools {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("soi-resume-{}", Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn install(&self, name: &str) -> String {
+            let dir = self.0.join("tools it's;$");
+            fs::create_dir_all(&dir).unwrap();
+            let executable = dir.join(name);
+            fs::write(
+                &executable,
+                concat!(
+                    "#!/bin/sh\n",
+                    "if [ \"$1\" = --version ]; then printf '2.4.2\\n'; exit 0; fi\n",
+                    "printf '%s\\000' \"$@\"\n",
+                    "printf 'PATH=%s\\000' \"$PATH\"\n",
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+            format!("{}:/usr/bin:/bin", dir.display())
+        }
+    }
+
+    impl Drop for Tools {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resumes_resolved_opencode_when_the_interactive_shell_has_a_different_path() {
+        let tools = Tools::new();
+        let path = tools.install("opencode");
+        let session = SessionMetadata {
+            provider: "opencode".into(),
+            id: "abc-123".into(),
+        };
+        let command = prepare_resume_on_path(&session, &path).unwrap();
+        let expected = format!("--standalone\0--session\0abc-123\0PATH={path}\0");
+        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let output = Command::new(shell)
+                .args(["-f", "-c", command.trim_end_matches('\r')])
+                .env_clear()
+                .env("HOME", &tools.0)
+                .env("ZDOTDIR", &tools.0)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, expected.as_bytes(), "{shell}");
+        }
+        assert_eq!(
+            session.id, "abc-123",
+            "preparation must not alter saved metadata"
+        );
+    }
+
+    #[test]
+    fn latest_sessions_keep_their_continue_argument() {
+        let tools = Tools::new();
+        let path = tools.install("claude");
+        let session = SessionMetadata {
+            provider: "claude".into(),
+            id: String::new(),
+        };
+        let command = prepare_resume_on_path(&session, &path).unwrap();
+        let output = Command::new("/bin/sh")
+            .args(["-c", command.trim_end_matches('\r')])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!("--continue\0PATH={path}\0").as_bytes()
+        );
+    }
+
+    #[test]
+    fn missing_executable_is_a_lookup_error_not_an_installation_claim() {
+        let tools = Tools::new();
+        let session = SessionMetadata {
+            provider: "opencode".into(),
+            id: "abc-123".into(),
+        };
+        let error = prepare_resume_on_path(&session, tools.0.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("startup PATH"));
+        assert!(!error.contains("not installed"));
+        assert_eq!(session.id, "abc-123");
+    }
+
+    #[test]
+    fn resume_quoting_rejects_control_characters_and_escapes_apostrophes() {
+        assert_eq!(
+            quote_resume_word("/tools/it's here").unwrap(),
+            "'/tools/it'\\''s here'"
+        );
+        for word in ["bad\rcommand", "bad\ncommand", "bad\0path", "bad\x1bpath"] {
+            assert!(quote_resume_word(word).is_err());
+        }
+    }
 }

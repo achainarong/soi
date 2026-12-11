@@ -97,6 +97,7 @@ pub(super) fn new_window(shared: &Rc<Shared>, session: Option<&WindowSession>, f
         .shrink_start_child(false)
         .build();
     window.set_child(Some(&main));
+    sidebar_box.set_visible(!session.is_some_and(|s| s.sidebar_hidden));
     toolbar.append(&agents.toggle);
     // Filled by `fill_task_menu`, again whenever shortcuts change.
     let task_menu = gio::Menu::new();
@@ -137,6 +138,7 @@ pub(super) fn new_window(shared: &Rc<Shared>, session: Option<&WindowSession>, f
         drop_hint: RefCell::default(),
         last_in_group: RefCell::default(),
         agents,
+        dir_browser: RefCell::default(),
     });
     shared.windows.borrow_mut().push(Rc::downgrade(&state));
 

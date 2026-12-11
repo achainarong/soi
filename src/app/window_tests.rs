@@ -11,6 +11,8 @@ macro_rules! checks {
 }
 
 checks![
+    dropped_files_insert_quoted_paths_only_into_the_target_terminal,
+    agent_context_menu_filters_inactive_sessions_and_stop_keeps_terminal,
     reload_shells_refresh_environment_across_windows_and_preserve_layout,
     reload_shells_skip_jobs_agents_and_unverified_prompts,
     reload_shells_failed_launch_keeps_the_existing_shell,
@@ -52,6 +54,7 @@ checks![
     numbers_count_within_the_group_and_groups_switch,
     windows_maximize_and_zoom_is_kept,
     the_agents_panel_keeps_its_width,
+    the_sidebar_hides_and_stays_hidden_after_a_restart,
     main_tabs_keep_independent_splits_and_focus,
     pane_cycling_wraps_within_the_selected_main_tab,
     main_tab_drag_reorders_and_combines_live_layouts,
@@ -73,6 +76,7 @@ checks![
     task_context_preview_and_history_work_in_real_windows,
     agent_navigation_keeps_sidebar_geometry_and_terminal_zoom,
     bash_marks_its_commands,
+    browse_directory_lists_subfolders_and_cds_on_a_second_press,
     closed_workspaces_reopen_and_closed_things_survive_a_restart,
     the_plan_beside_the_terminal_is_a_live_markdown_editor,
     agents_to_start_can_be_added_edited_and_removed,
@@ -80,6 +84,144 @@ checks![
     agents_started_through_a_wrapper_count_as_the_agent,
     skills_commands_and_collections_are_picked_by_clicking,
 ];
+
+fn dropped_files_insert_quoted_paths_only_into_the_target_terminal() {
+    isolated(
+        "dropped_files_insert_quoted_paths_only_into_the_target_terminal",
+        || {
+            let (_app, shared) = application();
+            let state = new_window(&shared, None, true);
+            let original_pane = current_pane(&state).unwrap();
+            let original = current_terminal(&state).unwrap();
+            split_pane(&state, &original_pane, gtk::Orientation::Horizontal);
+            let target = current_terminal(&state).unwrap();
+            wait_until(|| original.pid().is_some() && target.pid().is_some());
+            let original_input = original.capture_input_for_test();
+            let target_input = target.capture_input_for_test();
+            toggle_broadcast(&state);
+            let controllers = target.widget().observe_controllers();
+            let drop = (0..controllers.n_items())
+                .find_map(|i| {
+                    controllers
+                        .item(i)?
+                        .downcast::<gtk::DropTarget>()
+                        .ok()
+                        .filter(|drop| {
+                            drop.formats()
+                                .is_some_and(|f| f.contains_type(gdk::FileList::static_type()))
+                        })
+                })
+                .unwrap();
+            let paths = [home_dir().join("some folder"), home_dir().join("it's.txt")];
+            let files: Vec<_> = paths.iter().map(gio::File::for_path).collect();
+            let list = gdk::FileList::from_array(&files);
+            let value = glib::BoxedValue(list.to_value());
+            assert!(drop.emit_by_name::<bool>("drop", &[&value, &0.0f64, &0.0f64]));
+            let expected = format!(
+                "'{}' '{}' ",
+                paths[0].display(),
+                paths[1].to_str().unwrap().replace('\'', "'\\''")
+            );
+            assert_eq!(*target_input.borrow(), expected.as_bytes());
+            assert!(
+                original_input.borrow().is_empty(),
+                "file drops must not broadcast"
+            );
+            assert!(
+                !target_input.borrow().contains(&b'\r'),
+                "drop must not press Enter"
+            );
+            target_input.borrow_mut().clear();
+            let remote =
+                gdk::FileList::from_array(&[gio::File::for_uri("https://example.com/file")]);
+            let value = glib::BoxedValue(remote.to_value());
+            assert!(!drop.emit_by_name::<bool>("drop", &[&value, &0.0f64, &0.0f64]));
+            assert!(target_input.borrow().is_empty());
+            state.window.close();
+        },
+    );
+}
+
+fn agent_context_menu_filters_inactive_sessions_and_stop_keeps_terminal() {
+    isolated(
+        "agent_context_menu_filters_inactive_sessions_and_stop_keeps_terminal",
+        || {
+            fn session_filter(root: &gtk::Widget) -> Option<gtk::DropDown> {
+                if let Some(dropdown) = root.downcast_ref::<gtk::DropDown>()
+                    && dropdown
+                        .model()
+                        .and_downcast::<gtk::StringList>()
+                        .is_some_and(|model| model.string(0).as_deref() == Some("Active sessions"))
+                {
+                    return Some(dropdown.clone());
+                }
+                let mut child = root.first_child();
+                while let Some(widget) = child {
+                    if let Some(found) = session_filter(&widget) {
+                        return Some(found);
+                    }
+                    child = widget.next_sibling();
+                }
+                None
+            }
+            let (_app, shared) = application();
+            shared.settings.borrow_mut().agents = Some("sleep".into());
+            let state = new_window(&shared, None, true);
+            let pane = new_command_main_tab(
+                &state,
+                &home_dir(),
+                vec!["/bin/sleep".into(), "60".into()],
+                &[],
+            )
+            .unwrap();
+            let tab = state.panes.borrow()[&pane].current().unwrap();
+            wait_until(|| {
+                panel::sorted_agents(&shared)
+                    .iter()
+                    .any(|(t, _)| t.id == tab.id)
+            });
+            panel::refresh(&shared);
+            let pid = tab.terminal.pid();
+            let filter = session_filter(state.agents.panel.upcast_ref()).unwrap();
+            let row = state.agents.list.row_at_index(0).unwrap();
+            row.activate_action("agent-session.inactive", None).unwrap();
+            assert!(tab.agent_inactive.get());
+            assert_eq!(
+                tab.terminal.pid(),
+                pid,
+                "inactivation must not stop the process"
+            );
+            assert!(state.agents.list.row_at_index(0).is_none());
+            let layout = snapshot_layout(&state, pane.upcast_ref()).unwrap();
+            assert!(
+                matches!(layout, Layout::Pane { inactive_agents, .. } if inactive_agents == [tab.id])
+            );
+            filter.set_selected(1);
+            let row = state.agents.list.row_at_index(0).unwrap();
+            filter.set_selected(2);
+            assert!(state.agents.list.row_at_index(0).is_some());
+            row.activate_action("agent-session.inactive", None).unwrap();
+            assert!(!tab.agent_inactive.get());
+            filter.set_selected(0);
+            assert!(state.agents.list.row_at_index(0).is_some());
+            let target = tab.terminal.agent_stop_target().unwrap();
+            tab.terminal
+                .stop_agent(
+                    target,
+                    vec!["/bin/sh".into()],
+                    &home_dir(),
+                    panel::tab_env(tab.id),
+                )
+                .unwrap();
+            wait_until(|| tab.terminal.pid().is_some() && tab.terminal.pid() != pid);
+            assert_eq!(state.panes.borrow()[&pane].current().unwrap().id, tab.id);
+            assert!(tab.terminal.export(40).contains("agent stopped"));
+            tab.terminal.type_ahead("printf 'after-%s\\n' stop\r");
+            wait_until(|| tab.terminal.export(40).contains("after-stop"));
+            state.window.close();
+        },
+    );
+}
 
 fn reload_test_shell(shared: &Rc<Shared>) {
     fs::write(
@@ -2148,6 +2290,44 @@ fn the_agents_panel_keeps_its_width() {
     });
 }
 
+fn the_sidebar_hides_and_stays_hidden_after_a_restart() {
+    isolated("the_sidebar_hides_and_stays_hidden_after_a_restart", || {
+        let (app, shared) = application();
+        let window = new_window(&shared, None, true);
+        let main = window.window.child().and_downcast::<gtk::Paned>().unwrap();
+        wait_until(|| main.width() > 0);
+        main.set_position(300);
+        wait_until(|| main.position() == 300);
+        // Focus in the sidebar moves to the terminal when it hides.
+        window.list.grab_focus();
+        run_action(&window, "toggle-sidebar");
+        assert!(!actions::sidebar_shown(&window));
+        assert!(
+            gtk::prelude::GtkWindowExt::focus(&window.window)
+                .is_none_or(|focus| !focus.is_ancestor(&main.start_child().unwrap()))
+        );
+        save_all(&shared);
+        let id = window.id.get();
+        assert!(saved_window(id).sidebar_hidden);
+        assert_eq!(saved_window(id).sidebar_width, 300);
+        window.window.close();
+
+        wait_until(|| window.closing.get());
+        let restored = init_shared(&app);
+        restore_windows(&restored);
+        let window = &restored.windows()[0];
+        assert!(!actions::sidebar_shown(window));
+        run_action(window, "toggle-sidebar");
+        assert!(actions::sidebar_shown(window));
+        let main = window.window.child().and_downcast::<gtk::Paned>().unwrap();
+        wait_until(|| main.width() > 0);
+        assert_eq!(main.position(), 300);
+        save_all(&restored);
+        assert!(!saved_window(id).sidebar_hidden);
+        window.window.close();
+    });
+}
+
 fn windows_maximize_and_zoom_is_kept() {
     isolated("windows_maximize_and_zoom_is_kept", || {
         let (_app, shared) = application();
@@ -3348,6 +3528,91 @@ fn bash_marks_its_commands() {
         wait_until(|| window.closing.get());
         crate::term::wait_for_shutdown();
     });
+}
+
+fn browse_directory_lists_subfolders_and_cds_on_a_second_press() {
+    isolated(
+        "browse_directory_lists_subfolders_and_cds_on_a_second_press",
+        || {
+            let (_app, shared) = application();
+            let state = new_window(&shared, None, true);
+            let ws = active_workspace(&state).unwrap();
+            let target = ws.root_dir.join("projects").join("alpha");
+            fs::create_dir_all(&target).unwrap();
+            let tab = state.panes.borrow()[&current_pane(&state).unwrap()]
+                .current()
+                .unwrap();
+            wait_until(|| tab.terminal.pid().is_some());
+
+            run_action(&state, "browse-directory");
+            let browser = state.dir_browser.borrow().clone().unwrap();
+            assert_eq!(browser.path_label.label(), tilde(&ws.root_dir));
+            let rows = || (0..).map_while(|i| browser.list.row_at_index(i)).count();
+            assert!(rows() >= 2, "at least `..` and `projects`");
+
+            // Escape cancels: the entry's own handling must not swallow it
+            // before the popover closes.
+            browser.entry.emit_stop_search();
+            assert!(state.dir_browser.borrow().is_none(), "Escape closes it");
+            let pid = tab.terminal.pid().unwrap();
+            assert_eq!(
+                crate::platform::current().process_cwd(pid),
+                Some(ws.root_dir.clone()),
+                "cancelling must not cd"
+            );
+            wait_until(|| tab.terminal.has_terminal_focus());
+
+            run_action(&state, "browse-directory");
+            let browser = state.dir_browser.borrow().clone().unwrap();
+            browser.entry.set_text("proj");
+            wait_until(|| browser.shown.borrow().len() == 1);
+            browser.entry.emit_activate();
+            assert_eq!(*browser.dir.borrow(), ws.root_dir.join("projects"));
+
+            browser.entry.set_text("alpha");
+            wait_until(|| browser.shown.borrow().len() == 1);
+            browser.entry.emit_activate();
+            assert_eq!(*browser.dir.borrow(), target);
+
+            // The shortcut again `cd`s into the folder shown, not the
+            // highlight. A real second press lands on the popover's own key
+            // controller, not the window's (the popover is its own GTK
+            // root once it has focus) — simulate that controller directly
+            // rather than calling `run_action`, which would miss this.
+            let controller = (0..browser.entry.observe_controllers().n_items())
+                .find_map(|i| {
+                    browser
+                        .entry
+                        .observe_controllers()
+                        .item(i)?
+                        .downcast::<gtk::EventControllerKey>()
+                        .ok()
+                })
+                .unwrap();
+            let handled: bool = controller.emit_by_name(
+                "key-pressed",
+                &[
+                    &glib::translate::IntoGlib::into_glib(gdk::Key::o),
+                    &0u32,
+                    &gdk::ModifierType::META_MASK,
+                ],
+            );
+            assert!(
+                handled,
+                "Cmd+O on the popover's own controller must confirm"
+            );
+            assert!(
+                state.dir_browser.borrow().is_none(),
+                "closes once confirmed"
+            );
+            let pid = tab.terminal.pid().unwrap();
+            wait_until(|| crate::platform::current().process_cwd(pid).as_deref() == Some(&*target));
+            wait_until(|| tab.terminal.has_terminal_focus());
+
+            state.close_confirmed.set(true);
+            state.window.close();
+        },
+    );
 }
 
 fn closed_workspaces_reopen_and_closed_things_survive_a_restart() {

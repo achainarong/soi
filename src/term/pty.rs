@@ -309,6 +309,48 @@ pub fn foreground_programs(shell: u32) -> Vec<String> {
 }
 
 impl Pty {
+    pub fn foreground_group(&self) -> Result<i32, String> {
+        let fd = self
+            .master
+            .as_raw_fd()
+            .ok_or("PTY has no Unix descriptor")?;
+        // SAFETY: the master owns this descriptor for the call.
+        let group = unsafe { libc::tcgetpgrp(fd) };
+        if group <= 1 {
+            return Err("The terminal's foreground process group is unavailable.".into());
+        }
+        Ok(group)
+    }
+
+    /// Revalidate a confirmation's process group before signalling it. Never
+    /// signal an interactive parent shell, or a process-wide/global group.
+    pub fn stop_foreground(&self, expected: i32, direct: bool) -> Result<(), String> {
+        let pid = self.pid.ok_or("The terminal process is unavailable.")?;
+        if self.foreground_group()? != expected || (expected as u32 == pid && !direct) {
+            return Err("The foreground program changed; no stop signal was sent.".into());
+        }
+        if direct {
+            // SAFETY: we still own the unreaped PTY child. Direct launches
+            // start in their own process group, never Soi's group.
+            if unsafe { libc::getpgid(pid as i32) } != pid as i32 {
+                return Err("The agent's process group cannot be safely verified.".into());
+            }
+        }
+        // SAFETY: expected is a positively verified terminal group > 1.
+        if unsafe { libc::kill(-expected, libc::SIGTERM) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if direct && expected as u32 != pid {
+            // Also stop a direct-launch wrapper after its foreground child.
+            // ESRCH means it exited as a result of the first signal.
+            let result = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+            if result != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                return Err(io::Error::last_os_error().to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub fn size(&self) -> Result<PtySize, String> {
         self.master.get_size().map_err(|e| e.to_string())
     }
@@ -375,6 +417,75 @@ mod tests {
             cols: 80,
             pixel_width: 0,
             pixel_height: 0,
+        }
+    }
+
+    #[test]
+    fn stop_foreground_keeps_the_parent_shell_and_rejects_a_stale_target() {
+        let (mut pty, events) = spawn(
+            &["/bin/sh".into()],
+            &std::env::temp_dir(),
+            &[("PS1", "stop-test> ")],
+            test_size(),
+        )
+        .unwrap();
+        let pid = pty.pid.unwrap();
+        pty.write(b"sleep 60\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while foreground_program(pid).as_deref() != Some("sleep") {
+            assert!(Instant::now() < deadline, "test command never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let group = pty.foreground_group().unwrap();
+        assert_ne!(group as u32, pid);
+        pty.stop_foreground(group, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pty.foreground_group().ok() != Some(pid as i32) {
+            assert!(Instant::now() < deadline, "parent shell never returned");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pty.stop_foreground(group, false).is_err());
+        assert!(
+            pty.stop_foreground(pid as i32, false).is_err(),
+            "never signal the shell"
+        );
+        pty.write(b"printf 'parent-%s\\n' alive\n").unwrap();
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !output
+            .windows(b"parent-alive".len())
+            .any(|w| w == b"parent-alive")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "parent shell no longer accepts input"
+            );
+            if let Ok(Event::Output(bytes)) = events.try_recv() {
+                output.extend(bytes);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn stop_foreground_terminates_a_direct_launch() {
+        let (pty, events) = spawn(
+            &["/bin/sleep".into(), "60".into()],
+            &std::env::temp_dir(),
+            &[],
+            test_size(),
+        )
+        .unwrap();
+        let group = pty.foreground_group().unwrap();
+        pty.stop_foreground(group, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline, "direct process did not exit");
+            match events.try_recv() {
+                Ok(Event::Exited) => break,
+                Err(async_channel::TryRecvError::Closed) => panic!("missing exit event"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
         }
     }
 

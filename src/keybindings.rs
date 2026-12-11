@@ -215,6 +215,13 @@ pub const BINDINGS: &[Binding] = &[
     ),
     bind(
         "Workspaces",
+        "toggle-sidebar",
+        "Show or hide the workspace sidebar",
+        "<Shift><Control>s",
+        "<Meta>b",
+    ),
+    bind(
+        "Workspaces",
         "quick-switch",
         "Go to a workspace or agent by name",
         "<Shift><Control>p",
@@ -379,6 +386,15 @@ pub const BINDINGS: &[Binding] = &[
         "Browse mode (vim keys)",
         "<Shift><Control>space",
         "<Shift><Meta>space",
+    ),
+    bind(
+        "Terminal",
+        "browse-directory",
+        "Browse folders and cd into one",
+        "<Control>space",
+        // Plain Ctrl is the terminal's on a Mac (see `defaults_differ_on_a_mac`),
+        // so Cmd+Space here needs Ctrl held too; Cmd+O works alone instead.
+        "<Control><Meta>space|<Meta>o",
     ),
     bind(
         "Terminal",

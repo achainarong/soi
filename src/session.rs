@@ -68,6 +68,9 @@ pub struct WindowSession {
     /// The sidebar's width (0: the default).
     #[serde(default)]
     pub sidebar_width: i32,
+    /// The workspace sidebar on the left is hidden.
+    #[serde(default)]
+    pub sidebar_hidden: bool,
     /// The agents panel's width, kept while it's hidden (0: its natural width).
     #[serde(default)]
     pub agents_width: i32,
@@ -88,6 +91,7 @@ impl Default for WindowSession {
             width: 0,
             height: 0,
             sidebar_width: 0,
+            sidebar_hidden: false,
             agents_width: 0,
             last_used: 0,
         }
@@ -154,6 +158,9 @@ pub enum Layout {
         /// The agent session each tab ran, to resume it there after a restart.
         #[serde(default, skip_serializing_if = "no_agents")]
         agents: Vec<Option<SessionMetadata>>,
+        /// Manually inactive agent tabs; older sessions default to active.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inactive_agents: Vec<Uuid>,
         /// Fills the workspace, the other panes hidden.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         zoomed: bool,
@@ -193,6 +200,7 @@ impl Layout {
             active: 0,
             ids: Vec::new(),
             agents: Vec::new(),
+            inactive_agents: Vec::new(),
             zoomed: false,
         }
     }
@@ -742,6 +750,7 @@ mod tests {
                     }),
                 ],
                 zoomed: true,
+                inactive_agents: Vec::new(),
             }),
             end: Box::new(Layout::pane(PathBuf::from("/project/src"))),
         };
@@ -787,6 +796,31 @@ mod tests {
             !session.update_window(session.windows[1].clone()),
             "skip unchanged saves"
         );
+    }
+
+    #[test]
+    fn manually_inactive_agent_ids_round_trip_and_legacy_layouts_stay_active() {
+        let id = Uuid::new_v4();
+        let mut layout = Layout::pane(PathBuf::from("/project"));
+        if let Layout::Pane {
+            ids,
+            inactive_agents,
+            ..
+        } = &mut layout
+        {
+            ids.push(id);
+            inactive_agents.push(id);
+        }
+        let mut json = serde_json::to_value(&layout).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Layout>(json.clone()).unwrap(),
+            layout
+        );
+        json.as_object_mut().unwrap().remove("inactive_agents");
+        let old = serde_json::from_value::<Layout>(json).unwrap();
+        assert!(matches!(old, Layout::Pane { inactive_agents, .. } if inactive_agents.is_empty()));
+        let empty = serde_json::to_value(Layout::pane(PathBuf::from("/project"))).unwrap();
+        assert!(empty.get("inactive_agents").is_none());
     }
 
     #[test]

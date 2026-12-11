@@ -2,6 +2,7 @@
 //! letting its startup scripts block an agent launch.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,26 +12,44 @@ use std::time::Duration;
 use super::home;
 
 /// The PATH agent tabs run with: the configured shell's, then soi's own, then
-/// ~/.local/bin. Zsh is interactive too, so .zshrc can add NVM and other tools.
+/// ~/.local/bin and standard macOS tool locations. Zsh is interactive too,
+/// so .zshrc can add NVM and other tools.
 /// Each shell is asked once; changing profiles must not reuse another shell's PATH.
 pub fn agent_path(shell: &str) -> String {
     static PATHS: OnceLock<ShellPaths> = OnceLock::new();
     cached_path(PATHS.get_or_init(ShellPaths::default), shell, || {
         let login = login_path(shell).unwrap_or_default();
         let own = std::env::var_os("PATH").unwrap_or_default();
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        for dir in std::env::split_paths(&login)
-            .chain(std::env::split_paths(&own))
-            .chain([home().join(".local/bin")])
-        {
-            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
-        std::env::join_paths(dirs)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        merge_paths(OsStr::new(&login), &own, fallback_dirs(&home()))
     })
+}
+
+fn fallback_dirs(home: &Path) -> Vec<PathBuf> {
+    let dirs = vec![home.join(".local/bin")];
+    #[cfg(target_os = "macos")]
+    let dirs = dirs
+        .into_iter()
+        .chain([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ])
+        .collect();
+    dirs
+}
+
+fn merge_paths(login: &OsStr, own: &OsStr, fallback: Vec<PathBuf>) -> String {
+    let mut dirs = Vec::new();
+    for dir in std::env::split_paths(login)
+        .chain(std::env::split_paths(own))
+        .chain(fallback)
+    {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 type ShellPaths = Mutex<HashMap<String, Arc<OnceLock<String>>>>;
@@ -147,6 +166,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn fallback_path_finds_tools_when_login_and_desktop_paths_miss_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = ShellHome::new();
+        let tools = home.0.join("homebrew/bin");
+        fs::create_dir_all(&tools).unwrap();
+        let executable = tools.join("opencode");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = merge_paths(
+            OsStr::new(""),
+            OsStr::new("/usr/bin:/bin"),
+            vec![tools.clone()],
+        );
+        assert_eq!(find_program("opencode", &path), Some(executable));
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            dirs,
+            [PathBuf::from("/usr/bin"), PathBuf::from("/bin"), tools]
+        );
+    }
+
+    #[test]
+    fn path_fallbacks_preserve_shell_precedence_and_remove_duplicates() {
+        let path = merge_paths(
+            OsStr::new("/custom/bin:/usr/bin"),
+            OsStr::new("/usr/bin:/bin"),
+            vec![PathBuf::from("/custom/bin"), PathBuf::from("/fallback/bin")],
+        );
+        assert_eq!(path, "/custom/bin:/usr/bin:/bin:/fallback/bin");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fallbacks_cover_apple_silicon_and_intel_homebrew() {
+        assert_eq!(
+            fallback_dirs(Path::new("/home/test")),
+            [
+                PathBuf::from("/home/test/.local/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
     }
 
     #[test]

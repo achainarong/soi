@@ -391,8 +391,10 @@ pub(super) fn run_action(state: &App, id: &str) {
         }
         "search" => terminal.iter().for_each(|t| t.browse(true)),
         "browse" => terminal.iter().for_each(|t| t.browse(false)),
+        "browse-directory" => dir_browser::toggle(state),
         "settings" => open_settings(state),
         "quick-switch" => switcher::open(state),
+        "toggle-sidebar" => show_sidebar(state, !sidebar_shown(state)),
         "toggle-agents" => panel::toggle(state),
         "next-agent" => panel::next_agent(state),
         "task-details" => task_view::open(state),
@@ -421,6 +423,39 @@ pub(super) fn run_action(state: &App, id: &str) {
             }
         }
     }
+}
+
+/// The workspace sidebar: the start of the window's main split.
+fn sidebar_box(state: &App) -> Option<gtk::Widget> {
+    state
+        .window
+        .child()
+        .and_downcast::<gtk::Paned>()
+        .and_then(|main| main.start_child())
+}
+
+/// Whether the workspace sidebar on the left is shown.
+pub(super) fn sidebar_shown(state: &App) -> bool {
+    sidebar_box(state).is_none_or(|sidebar| sidebar.is_visible())
+}
+
+/// Shows or hides the workspace sidebar. Its width is kept meanwhile.
+pub(super) fn show_sidebar(state: &App, shown: bool) {
+    let Some(sidebar) = sidebar_box(state) else {
+        return;
+    };
+    if sidebar.is_visible() == shown {
+        return;
+    }
+    // Focus inside the hidden sidebar would be lost: give it to the terminal.
+    let had_focus = !shown
+        && gtk::prelude::GtkWindowExt::focus(&state.window)
+            .is_some_and(|focus| focus.is_ancestor(&sidebar));
+    sidebar.set_visible(shown);
+    if had_focus && let Some(terminal) = current_terminal(state) {
+        terminal.widget().grab_focus();
+    }
+    state.shared.session_dirty.set(true);
 }
 
 /// Reload live terminals in every open window, not closed saved contexts.

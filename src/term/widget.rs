@@ -220,7 +220,8 @@ struct Inner {
     /// The shell starts once the widget has a size, so programs see the
     /// real terminal size from the beginning.
     spawn: RefCell<Option<SpawnRequest>>,
-    launch: SpawnRequest,
+    launch: RefCell<SpawnRequest>,
+    shell_after_stop: RefCell<Option<SpawnRequest>>,
     reloading: Cell<bool>,
     process_generation: Cell<u64>,
     starting: Cell<bool>,
@@ -292,6 +293,15 @@ pub struct TermView {
     inner: Rc<Inner>,
 }
 
+/// A confirmation is valid only for this exact terminal process and group.
+#[derive(Clone, Copy)]
+pub struct StopTarget {
+    pid: u32,
+    group: i32,
+    generation: u64,
+    direct: bool,
+}
+
 impl TermView {
     pub fn new(
         argv: Vec<String>,
@@ -325,7 +335,8 @@ impl TermView {
             pty: RefCell::default(),
             program: RefCell::default(),
             spawn: RefCell::new(Some(launch.clone())),
-            launch,
+            launch: RefCell::new(launch),
+            shell_after_stop: RefCell::default(),
             reloading: Cell::new(false),
             process_generation: Cell::new(0),
             starting: Cell::new(false),
@@ -565,7 +576,7 @@ impl TermView {
         let Some(pid) = self.pid() else {
             return Ok(false);
         };
-        let request = inner.launch.clone();
+        let request = inner.launch.borrow().clone();
         let Some(program) = request.argv.first() else {
             return Ok(false);
         };
@@ -643,6 +654,76 @@ impl TermView {
                 .commands()
                 .next_back()
                 .is_some_and(|c| c.output.is_none() || c.end.is_some())
+    }
+
+    pub fn agent_stop_target(&self) -> Result<StopTarget, String> {
+        let inner = &self.inner;
+        if inner.exited.get()
+            || inner.starting.get()
+            || inner.reloading.get()
+            || inner.shell_after_stop.borrow().is_some()
+        {
+            return Err("The terminal is not ready to stop an agent.".into());
+        }
+        let pty = inner.pty.borrow();
+        let pty = pty.as_ref().ok_or("The agent has no running terminal.")?;
+        let pid = pty.pid.ok_or("The agent process is unavailable.")?;
+        let group = pty.foreground_group()?;
+        let direct = inner.program.borrow().is_some();
+        if !direct && group as u32 == pid {
+            return Err("No agent is running in the foreground of this shell.".into());
+        }
+        Ok(StopTarget {
+            pid,
+            group,
+            generation: inner.process_generation.get(),
+            direct,
+        })
+    }
+
+    /// Stop an agent, not the pane. A directly launched agent is replaced by
+    /// a normal shell after its PTY exits, using the same widget and output.
+    pub fn stop_agent(
+        &self,
+        target: StopTarget,
+        shell: Vec<String>,
+        cwd: &Path,
+        mut env: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let inner = &self.inner;
+        if self.pid() != Some(target.pid)
+            || inner.process_generation.get() != target.generation
+            || inner.program.borrow().is_some() != target.direct
+            || inner.shell_after_stop.borrow().is_some()
+            || self.area.root().is_none()
+        {
+            return Err("The agent changed or its terminal closed; nothing was stopped.".into());
+        }
+        if target.direct {
+            if shell.is_empty() {
+                return Err("No shell is configured for this terminal.".into());
+            }
+            env.extend([
+                ("TERM".into(), "xterm-256color".into()),
+                ("COLORTERM".into(), "truecolor".into()),
+            ]);
+            inner.shell_after_stop.replace(Some(SpawnRequest {
+                argv: shell,
+                cwd: cwd.to_path_buf(),
+                env,
+                input: String::new(),
+            }));
+        }
+        let result = inner
+            .pty
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| "The terminal has exited.".to_string())
+            .and_then(|pty| pty.stop_foreground(target.group, target.direct));
+        if result.is_err() {
+            inner.shell_after_stop.take();
+        }
+        result
     }
 
     /// Every program in the foreground, the leading one first: also those a
@@ -1872,6 +1953,20 @@ impl Inner {
                             crate::log::if_slow("terminal output", started);
                         }
                         if exited {
+                            if let Some(request) = inner.shell_after_stop.take() {
+                                inner.pty.take();
+                                inner.program.take();
+                                inner.launch.replace(request.clone());
+                                inner.feeder.replace(Feeder::default());
+                                inner.on_output(
+                                    b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[=0u\x1b[0m\r\nsoi: agent stopped; starting shell.\r\n"
+                                );
+                                inner.spawn.replace(Some(request));
+                                if let Some((width, height)) = inner.deferred_size.get() {
+                                    inner.relayout(width, height);
+                                }
+                                break;
+                            }
                             inner.exited.set(true);
                             if let Some(on_exit) = inner.on_exit.borrow().as_ref() {
                                 on_exit();
@@ -2704,6 +2799,47 @@ fn outline(snapshot: &gtk::Snapshot, color: Rgb, width: f64, x: f64, y: f64, w: 
 }
 
 fn install_handlers(area: &TermArea, inner: &Rc<Inner>) {
+    let files = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    let weak = Rc::downgrade(inner);
+    files.connect_drop(move |_, value, _, _| {
+        let Some(inner) = weak.upgrade() else {
+            return false;
+        };
+        let Ok(files) = value.get::<gdk::FileList>() else {
+            return false;
+        };
+        let paths: Option<Vec<PathBuf>> = files.files().iter().map(gio::File::path).collect();
+        let result = paths
+            .ok_or_else(|| "Only local files and folders can be dropped.".to_string())
+            .and_then(super::file_drop::quote_paths);
+        match result {
+            Ok(text) => {
+                if inner.exited.get()
+                    || inner.reloading.get()
+                    || inner.spawn.borrow().is_some()
+                    || inner.shell_after_stop.borrow().is_some()
+                {
+                    return false;
+                }
+                // Only this pane gets the drop, even while broadcasting.
+                // There is no newline, so unbracketed paste cannot run it.
+                inner.send_paste(&text);
+                if let Some(area) = inner.area() {
+                    area.grab_focus();
+                }
+                true
+            }
+            Err(error) => {
+                if let Some(area) = inner.area() {
+                    area.error_bell();
+                    area.set_tooltip_text(Some(&error));
+                }
+                false
+            }
+        }
+    });
+    area.add_controller(files);
+
     let weak = Rc::downgrade(inner);
     area.set_draw_func(move |area, snapshot| {
         if let Some(inner) = weak.upgrade() {

@@ -118,6 +118,7 @@ pub(in crate::app) fn add_command_tab(
         id,
         terminal: terminal.clone(),
         agent: RefCell::default(),
+        agent_inactive: Cell::new(false),
         resume: RefCell::default(),
         dot,
         button: button.clone(),
@@ -509,6 +510,7 @@ pub(in crate::app) fn reopen_tab(state: &App) {
                         active: 0,
                         ids: vec![id],
                         agents: Vec::new(),
+                        inactive_agents: Vec::new(),
                         zoomed: false,
                     },
                 };

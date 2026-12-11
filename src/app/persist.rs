@@ -302,6 +302,7 @@ pub(super) fn snapshot(state: &App) -> WindowSession {
             .child()
             .and_downcast::<gtk::Paned>()
             .map_or(0, |main| main.position()),
+        sidebar_hidden: !sidebar_shown(state),
         agents_width: panel::width(state),
     }
 }
@@ -345,6 +346,13 @@ pub(super) fn snapshot_layout(state: &App, widget: &gtk::Widget) -> Option<Layou
         tabs: if tabs.len() > 1 { tabs } else { Vec::new() },
         ids,
         agents,
+        inactive_agents: pane
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|tab| tab.agent_inactive.get())
+            .map(|tab| tab.id)
+            .collect(),
         zoomed: widget.has_css_class("zoomed"),
     })
 }
@@ -357,6 +365,7 @@ pub(super) fn build_layout(state: &App, layout: &Layout) -> gtk::Widget {
             active,
             ids,
             agents,
+            inactive_agents,
             zoomed,
         } => {
             let tabs = if tabs.is_empty() {
@@ -365,6 +374,11 @@ pub(super) fn build_layout(state: &App, layout: &Layout) -> gtk::Widget {
                 tabs.as_slice()
             };
             let pane = new_pane(state, tabs, ids, agents, *active);
+            if let Some(info) = state.panes.borrow().get(&pane) {
+                for tab in info.tabs.borrow().iter() {
+                    tab.agent_inactive.set(inactive_agents.contains(&tab.id));
+                }
+            }
             if *zoomed {
                 // Zoomed once it's in its workspace (see `add_workspace_ui`).
                 pane.add_css_class("zoom-when-shown");

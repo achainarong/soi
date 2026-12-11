@@ -8,6 +8,7 @@
 mod area;
 mod boxdraw;
 mod browse;
+mod file_drop;
 mod graphics;
 mod keys;
 mod links;

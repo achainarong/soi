@@ -37,6 +37,7 @@ pub(super) struct AgentsUi {
     /// mentions every word typed.
     search: gtk::SearchEntry,
     activity_filter: gtk::DropDown,
+    session_filter: gtk::DropDown,
     task_filter: gtk::DropDown,
     /// Shows or hides the panel; says how many agents need you.
     pub(super) toggle: gtk::Button,
@@ -97,7 +98,7 @@ pub(super) fn build(shown: bool, width: i32) -> AgentsUi {
     list.add_css_class("navigation-sidebar");
     list.set_placeholder(Some(
         &gtk::Label::builder()
-            .label("No agents running.\nStart Claude Code, OpenCode or another agent in a tab.")
+            .label("No matching agents.\nStart an agent or change the session filters.")
             .wrap(true)
             .justify(gtk::Justification::Center)
             .margin_top(24)
@@ -164,6 +165,11 @@ pub(super) fn build(shown: bool, width: i32) -> AgentsUi {
         "Idle",
         "Exited",
     ]);
+    let session_filter =
+        gtk::DropDown::from_strings(&["Active sessions", "Inactive sessions", "All sessions"]);
+    session_filter.set_tooltip_text(Some(
+        "Manually inactive sessions stay running. Right-click a session to reactivate it.",
+    ));
     let task_filter = gtk::DropDown::from_strings(&[
         "All tasks",
         "Active",
@@ -176,6 +182,7 @@ pub(super) fn build(shown: bool, width: i32) -> AgentsUi {
         .css_classes(["agents-search"])
         .build();
     panel.append(&search);
+    panel.append(&session_filter);
     // Side by side: they narrow the list, not head it.
     let filters = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     filters.add_css_class("agents-filters");
@@ -213,6 +220,7 @@ pub(super) fn build(shown: bool, width: i32) -> AgentsUi {
         list,
         search,
         activity_filter,
+        session_filter,
         task_filter,
         toggle,
         count,
@@ -227,7 +235,11 @@ pub(super) fn build(shown: bool, width: i32) -> AgentsUi {
 
 /// Wires a new window's panel, banner and focus tracking.
 pub(super) fn connect(state: &App) {
-    for filter in [&state.agents.activity_filter, &state.agents.task_filter] {
+    for filter in [
+        &state.agents.activity_filter,
+        &state.agents.task_filter,
+        &state.agents.session_filter,
+    ] {
         let shared = Rc::downgrade(&state.shared);
         filter.connect_selected_notify(move |_| {
             if let Some(shared) = shared.upgrade() {
@@ -715,7 +727,10 @@ pub(super) fn focus_tab(shared: &Rc<Shared>, id: Uuid) {
 /// Goes to the next agent that needs you, or else the next agent.
 pub(super) fn next_agent(state: &App) {
     let shared = &state.shared;
-    let agents = sorted_agents(shared);
+    let agents: Vec<_> = sorted_agents(shared)
+        .into_iter()
+        .filter(|(tab, _)| !tab.agent_inactive.get())
+        .collect();
     let waiting: Vec<&(Rc<Tab>, Agent)> = agents
         .iter()
         .filter(|(_, agent)| agent.unseen || agent.state == AgentState::Input)
@@ -794,6 +809,25 @@ fn matches_filters(
             }))
 }
 
+fn matches_session_filter(selected: u32, inactive: bool) -> bool {
+    match selected {
+        0 => !inactive,
+        1 => inactive,
+        2 => true,
+        _ => false,
+    }
+}
+
+fn set_session_inactive(shared: &Rc<Shared>, id: Uuid, inactive: bool) {
+    let tab = shared.tabs.borrow().get(&id).and_then(Weak::upgrade);
+    if let Some(tab) = tab
+        && tab.agent_inactive.replace(inactive) != inactive
+    {
+        shared.session_dirty.set(true);
+        refresh(shared);
+    }
+}
+
 /// Whether `fields` mention every word of `query`, ignoring case.
 fn matches_search(query: &str, fields: &[&str]) -> bool {
     let text = fields.join("\n").to_lowercase();
@@ -863,6 +897,9 @@ pub(super) fn refresh(shared: &Rc<Shared>) {
         let mut rows = Vec::new();
         let query = ui.search.text();
         for (tab, agent) in &agents {
+            if !matches_session_filter(ui.session_filter.selected(), tab.agent_inactive.get()) {
+                continue;
+            }
             let task = tasks::task_for_tab(shared, tab);
             if !matches_filters(
                 ui.activity_filter.selected(),
@@ -1067,6 +1104,7 @@ fn agent_row(shared: &Rc<Shared>, id: Uuid) -> AgentRow {
         .css_classes(["agent-row"])
         .tooltip_text("Go to this agent")
         .build();
+    install_session_menu(shared, &row, id);
     AgentRow {
         id,
         row,
@@ -1081,6 +1119,135 @@ fn agent_row(shared: &Rc<Shared>, id: Uuid) -> AgentRow {
         usage,
         reply,
     }
+}
+
+fn install_session_menu(shared: &Rc<Shared>, row: &gtk::ListBoxRow, id: Uuid) {
+    let actions = gio::SimpleActionGroup::new();
+    let inactive = gio::SimpleAction::new("inactive", None);
+    let weak = Rc::downgrade(shared);
+    inactive.connect_activate(move |_, _| {
+        let Some(shared) = weak.upgrade() else { return };
+        let tab = shared.tabs.borrow().get(&id).and_then(Weak::upgrade);
+        if let Some(tab) = tab {
+            set_session_inactive(&shared, id, !tab.agent_inactive.get());
+        }
+    });
+    actions.add_action(&inactive);
+    let stop = gio::SimpleAction::new("stop", None);
+    let weak = Rc::downgrade(shared);
+    stop.connect_activate(move |_, _| {
+        if let Some(shared) = weak.upgrade() {
+            request_stop_agent(&shared, id);
+        }
+    });
+    actions.add_action(&stop);
+    row.insert_action_group("agent-session", Some(&actions));
+    let click = gtk::GestureClick::new();
+    click.set_button(3);
+    let (weak, row_ref) = (Rc::downgrade(shared), row.downgrade());
+    click.connect_pressed(move |gesture, _, x, y| {
+        let (Some(shared), Some(row)) = (weak.upgrade(), row_ref.upgrade()) else {
+            return;
+        };
+        let tab = shared.tabs.borrow().get(&id).and_then(Weak::upgrade);
+        let Some(tab) = tab else { return };
+        let menu = gio::Menu::new();
+        menu.append(
+            Some(if tab.agent_inactive.get() {
+                "Reactivate"
+            } else {
+                "Mark inactive"
+            }),
+            Some("agent-session.inactive"),
+        );
+        if tab.agent.borrow().state != AgentState::Exited {
+            menu.append(Some("Stop agent…"), Some("agent-session.stop"));
+        }
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        sidebar::show_popover(
+            &row,
+            popover.upcast_ref(),
+            gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+        );
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+    });
+    row.add_controller(click);
+}
+
+fn request_stop_agent(shared: &Rc<Shared>, id: Uuid) {
+    let Some(tab) = shared.tabs.borrow().get(&id).and_then(Weak::upgrade) else {
+        return;
+    };
+    let Some((owner, _, _)) = locate(shared, &tab) else {
+        return;
+    };
+    let target = match tab.terminal.agent_stop_target() {
+        Ok(target) => target,
+        Err(error) => {
+            gtk::AlertDialog::builder()
+                .message("Cannot stop this agent")
+                .detail(error)
+                .build()
+                .show(Some(&owner.window));
+            return;
+        }
+    };
+    let program = tab.agent.borrow().program.clone();
+    let dialog = gtk::AlertDialog::builder()
+        .message(format!(
+            "Stop {}?",
+            program.as_deref().unwrap_or("this agent")
+        ))
+        .detail(
+            "Stops the agent's foreground process group. Unsaved agent work may be lost. \
+             The terminal pane and its output stay open. Agents that ignore termination \
+             signals may need to be stopped manually.",
+        )
+        .buttons(["Cancel", "Stop agent"])
+        .cancel_button(0)
+        .default_button(0)
+        .modal(true)
+        .build();
+    let weak = Rc::downgrade(shared);
+    dialog.choose(Some(&owner.window), gio::Cancellable::NONE, move |answer| {
+        if !matches!(answer, Ok(1)) {
+            return;
+        }
+        let Some(shared) = weak.upgrade() else { return };
+        if shared.shutting_down.get() {
+            return;
+        }
+        let tab = shared.tabs.borrow().get(&id).and_then(Weak::upgrade);
+        let Some(tab) = tab else { return };
+        let Some((owner, _, _)) = locate(&shared, &tab) else {
+            return;
+        };
+        if tab.agent.borrow().program != program {
+            return;
+        }
+        let (mut shell, integration) = {
+            let settings = shared.settings.borrow();
+            (settings.shell_command(), settings.shell_integration())
+        };
+        let mut env = tab_env(id);
+        env.push(("TERM_PROGRAM".into(), "soi".into()));
+        if integration {
+            shell = crate::shell_integration::wrap(shell, &mut env);
+        }
+        match tab.terminal.stop_agent(target, shell, &tab_cwd(&tab), env) {
+            Ok(()) => {
+                tab.resume.take();
+                shared.session_dirty.set(true);
+            }
+            Err(error) => {
+                gtk::AlertDialog::builder()
+                    .message("Could not stop the agent")
+                    .detail(error)
+                    .build()
+                    .show(Some(&owner.window));
+            }
+        }
+    });
 }
 
 /// Types a reply into the agent's tab and presses Enter. An empty one is
@@ -1137,7 +1304,12 @@ fn update_row(
     row.time
         .set_label(&elapsed(now.duration_since(agent.since)));
     row.status.set_label(&format!(
-        "{} · {}",
+        "{}{} · {}",
+        if tab.agent_inactive.get() {
+            "Inactive · "
+        } else {
+            ""
+        },
         agent.program.as_deref().unwrap_or_default(),
         agent.state.label()
     ));
@@ -1343,5 +1515,16 @@ mod tests {
         assert_eq!(elapsed(Duration::from_secs(5)), "5s");
         assert_eq!(elapsed(Duration::from_secs(125)), "2m");
         assert_eq!(elapsed(Duration::from_secs(7300)), "2h");
+    }
+
+    #[test]
+    fn manually_inactive_sessions_have_an_independent_filter() {
+        assert!(matches_session_filter(0, false));
+        assert!(!matches_session_filter(0, true));
+        assert!(matches_session_filter(1, true));
+        assert!(!matches_session_filter(1, false));
+        assert!(matches_session_filter(2, true));
+        assert!(matches_session_filter(2, false));
+        assert!(!matches_session_filter(u32::MAX, false));
     }
 }

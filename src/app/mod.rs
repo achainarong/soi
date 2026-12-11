@@ -22,6 +22,7 @@ use crate::theme::{self, TerminalTheme};
 
 mod actions;
 mod changes;
+mod dir_browser;
 mod layout_drag;
 mod panel;
 mod panes;
@@ -123,6 +124,8 @@ struct Tab {
     terminal: TermView,
     /// The coding agent running here, if any.
     agent: RefCell<Agent>,
+    /// Manual panel organization, independent of the process/activity state.
+    agent_inactive: Cell<bool>,
     /// The session of the agent running here, as it reported it, to resume
     /// it after a restart.
     resume: RefCell<Option<SessionMetadata>>,
@@ -315,6 +318,8 @@ struct State {
     profile_slot: gtk::Box,
     /// The agents panel, its toggle and notifications.
     agents: panel::AgentsUi,
+    /// The folder browser, while it is open (see `dir_browser::toggle`).
+    dir_browser: RefCell<Option<Rc<dir_browser::Browser>>>,
 }
 
 type App = Rc<State>;
