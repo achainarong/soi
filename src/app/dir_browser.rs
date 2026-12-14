@@ -60,6 +60,9 @@ fn confirm(state: &App) {
         state: gdk::ModifierType::empty(),
         base: None,
     });
+    // Before popdown, not after: once the popover starts closing, grabbing
+    // focus elsewhere races its own close/hide teardown.
+    browser.terminal.widget().grab_focus();
     browser.popover.popdown();
 }
 
@@ -180,7 +183,11 @@ fn open(state: &App, tab: &Rc<Tab>) {
     // it; close explicitly once the entry gives up on it.
     entry.connect_stop_search({
         let popover = popover.downgrade();
+        let terminal = tab.terminal.clone();
         move |_| {
+            // Before popdown, not after: once the popover starts closing,
+            // grabbing focus elsewhere races its own close/hide teardown.
+            terminal.widget().grab_focus();
             if let Some(popover) = popover.upgrade() {
                 popover.popdown();
             }
@@ -188,19 +195,10 @@ fn open(state: &App, tab: &Rc<Tab>) {
     });
     popover.connect_closed({
         let weak = Rc::downgrade(state);
-        let terminal = tab.terminal.clone();
         move |_| {
             if let Some(state) = weak.upgrade() {
                 state.dir_browser.borrow_mut().take();
             }
-            // Closing (confirmed, cancelled, or dismissed) leaves no widget
-            // focused otherwise: back to the terminal it was opened from,
-            // once the popover's own close has fully let go of the focus
-            // chain (compare `show_popover`'s own deferred unparenting).
-            let terminal = terminal.clone();
-            glib::idle_add_local_once(move || {
-                terminal.widget().grab_focus();
-            });
         }
     });
 
