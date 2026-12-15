@@ -177,7 +177,10 @@ mod tests {
     type Acquire = Pin<Box<dyn Future<Output = Slot>>>;
 
     fn poll(future: &mut Acquire) -> Option<Slot> {
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
             Poll::Ready(slot) => Some(slot),
             Poll::Pending => None,
         }
