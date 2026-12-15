@@ -992,6 +992,18 @@ impl TermView {
         }
     }
 
+    /// Sets `key` in the environment of the program this terminal is about
+    /// to start. False when it has started already: too late for that.
+    pub fn set_start_env(&self, key: &str, value: &str) -> bool {
+        let mut spawn = self.inner.spawn.borrow_mut();
+        let Some(request) = spawn.as_mut() else {
+            return false;
+        };
+        request.env.retain(|(k, _)| k != key);
+        request.env.push((key.into(), value.into()));
+        true
+    }
+
     /// Exit statuses of the commands the shell marked, oldest first.
     #[cfg(feature = "gui-tests")]
     pub fn exit_statuses(&self) -> Vec<Option<i32>> {

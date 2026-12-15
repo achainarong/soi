@@ -333,7 +333,14 @@ async fn drain_resumes() {
             continue;
         };
         match result {
-            Ok(Ok(command)) => tab.terminal.type_ahead(&command),
+            Ok(Ok(resume)) => {
+                let command = if tab.terminal.set_start_env(AGENT_PATH_VAR, &resume.path) {
+                    resume.via_env()
+                } else {
+                    resume.inline()
+                };
+                tab.terminal.type_ahead(&command);
+            }
             Ok(Err(error)) => crate::log::write(&format!(
                 "cannot resume {}: {error}",
                 request.session.provider
@@ -368,12 +375,42 @@ fn resume_is_live(request: &ResumeRequest) -> bool {
         && window_of(&shared, tab.terminal.widget()).is_some_and(|state| !state.closing.get())
 }
 
-fn prepare_resume(session: &SessionMetadata, shell: &str) -> Result<String, String> {
+/// Where a resumed agent's PATH reaches the shell: its environment, set
+/// when the shell starts.
+const AGENT_PATH_VAR: &str = "SOI_AGENT_PATH";
+
+/// An agent's resume command, ready to type into its tab's shell.
+#[derive(Debug)]
+struct PreparedResume {
+    /// The PATH the agent was found on, for it to run with.
+    path: String,
+    /// The agent and its arguments, each quoted for the shell.
+    words: String,
+}
+
+impl PreparedResume {
+    /// For a shell started with `AGENT_PATH_VAR` set to `path`. Short, as
+    /// it must be: it's typed before the shell reads it, and until then the
+    /// terminal keeps at most 1024 bytes of a line (MAX_CANON on macOS),
+    /// less than a PATH can be.
+    fn via_env(&self) -> String {
+        format!("/usr/bin/env PATH=\"${AGENT_PATH_VAR}\" {}\r", self.words)
+    }
+
+    /// With the PATH written out: for a shell that started already.
+    fn inline(&self) -> String {
+        // `prepare_resume_on_path` checked that `path` quotes.
+        let path = quote_resume_word(&self.path).unwrap_or_default();
+        format!("/usr/bin/env PATH={path} {}\r", self.words)
+    }
+}
+
+fn prepare_resume(session: &SessionMetadata, shell: &str) -> Result<PreparedResume, String> {
     let path = crate::agents::agent_path(shell);
     prepare_resume_on_path(session, &path)
 }
 
-fn prepare_resume_on_path(session: &SessionMetadata, path: &str) -> Result<String, String> {
+fn prepare_resume_on_path(session: &SessionMetadata, path: &str) -> Result<PreparedResume, String> {
     let mut command = session.resume_command()?;
     let executable = crate::agents::find_program(&command[0], path)
         .ok_or_else(|| format!("cannot find {} on Soi's startup PATH", command[0]))?;
@@ -391,11 +428,11 @@ fn prepare_resume_on_path(session: &SessionMetadata, path: &str) -> Result<Strin
         .iter()
         .map(|word| quote_resume_word(word))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(format!(
-        "/usr/bin/env PATH={} {}\r",
-        quote_resume_word(path)?,
-        words.join(" ")
-    ))
+    quote_resume_word(path)?;
+    Ok(PreparedResume {
+        path: path.to_string(),
+        words: words.join(" "),
+    })
 }
 
 fn quote_resume_word(word: &str) -> Result<String, String> {
@@ -531,26 +568,29 @@ mod resume_tests {
             provider: "opencode".into(),
             id: "abc-123".into(),
         };
-        let command = prepare_resume_on_path(&session, &path).unwrap();
+        let resume = prepare_resume_on_path(&session, &path).unwrap();
         let expected = format!("--standalone\0--session\0abc-123\0PATH={path}\0");
         for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
             if !Path::new(shell).exists() {
                 continue;
             }
-            let output = Command::new(shell)
-                .args(["-f", "-c", command.trim_end_matches('\r')])
-                .env_clear()
-                .env("HOME", &tools.0)
-                .env("ZDOTDIR", &tools.0)
-                .env("PATH", "/usr/bin:/bin")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{shell}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(output.stdout, expected.as_bytes(), "{shell}");
+            for command in [resume.via_env(), resume.inline()] {
+                let output = Command::new(shell)
+                    .args(["-f", "-c", command.trim_end_matches('\r')])
+                    .env_clear()
+                    .env("HOME", &tools.0)
+                    .env("ZDOTDIR", &tools.0)
+                    .env("PATH", "/usr/bin:/bin")
+                    .env(AGENT_PATH_VAR, &path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{shell}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(output.stdout, expected.as_bytes(), "{shell}: {command}");
+            }
         }
         assert_eq!(
             session.id, "abc-123",
@@ -566,10 +606,11 @@ mod resume_tests {
             provider: "claude".into(),
             id: String::new(),
         };
-        let command = prepare_resume_on_path(&session, &path).unwrap();
+        let command = prepare_resume_on_path(&session, &path).unwrap().via_env();
         let output = Command::new("/bin/sh")
             .args(["-c", command.trim_end_matches('\r')])
             .env("PATH", "/usr/bin:/bin")
+            .env(AGENT_PATH_VAR, &path)
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -577,6 +618,23 @@ mod resume_tests {
             output.stdout,
             format!("--continue\0PATH={path}\0").as_bytes()
         );
+    }
+
+    #[test]
+    fn typed_resume_fits_a_terminal_line_whatever_the_path() {
+        let tools = Tools::new();
+        let found = tools.install("claude");
+        // Longer than the 1024 bytes a terminal keeps of a line typed ahead.
+        let long: Vec<String> = (0..200).map(|i| format!("/opt/tools-{i}/bin")).collect();
+        let path = format!("{found}:{}", long.join(":"));
+        let session = SessionMetadata {
+            provider: "claude".into(),
+            id: String::new(),
+        };
+        let resume = prepare_resume_on_path(&session, &path).unwrap();
+        assert!(resume.inline().len() > 1024);
+        assert!(resume.via_env().len() < 1024, "{}", resume.via_env());
+        assert!(!resume.via_env().contains("/opt/tools-"));
     }
 
     #[test]
