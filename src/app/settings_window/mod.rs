@@ -263,6 +263,11 @@ popover check, popover radio {{ color: {fg}; }}
 .agents-notices list row:hover {{ background-color: {hover}; }}
 .agents-panel {{ border-left: 1px solid {border}; }}
 .agents-notices {{ border-top: 1px solid {border}; }}
+/* Scrollbars (the terminal's overlay one and every list's) in the theme's text color, not GTK's greys. */
+scrollbar, scrollbar trough {{ background-color: transparent; background-image: none; border: none; box-shadow: none; }}
+scrollbar slider {{ background-color: {scroll_thumb}; border: none; box-shadow: none; }}
+scrollbar slider:hover {{ background-color: {scroll_hover}; }}
+scrollbar slider:active {{ background-color: {accent}; }}
 ",
         window = rgba(bg, opacity),
         percent = (scale * 100.0).round(),
@@ -278,6 +283,8 @@ popover check, popover radio {{ color: {fg}; }}
         focus_border = rgba(accent, 0.35),
         drop = rgba(accent, 0.3),
         tab_active = rgba(fg, 0.12),
+        scroll_thumb = rgba(fg, 0.35),
+        scroll_hover = rgba(fg, 0.55),
         accent = rgba(accent, 1.0),
         yellow = rgba(visible(3), 1.0),
         green = rgba(visible(2), 1.0),

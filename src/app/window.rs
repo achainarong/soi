@@ -711,15 +711,34 @@ fn keep_outside_size(window: &gtk::ApplicationWindow) {
         let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() else {
             return;
         };
+        // The fix-up makes GTK's layer drop its tiles, which shows as a
+        // flicker, so only once per real size change: the backend also
+        // notifies while the window is merely moved, and twice (width and
+        // height) for one resize.
+        let surface = toplevel.upcast_ref::<gdk::Surface>();
+        let last = Rc::new(std::cell::Cell::new((surface.width(), surface.height())));
+        let pending = Rc::new(std::cell::Cell::new(false));
         for property in ["width", "height"] {
-            let window = window.downgrade();
+            let (window, last, pending) = (window.downgrade(), last.clone(), pending.clone());
             toplevel.connect_notify_local(Some(property), move |_, _| {
-                let window = window.clone();
+                if pending.replace(true) {
+                    return;
+                }
+                let (window, last, pending) = (window.clone(), last.clone(), pending.clone());
                 glib::idle_add_local_once(move || {
-                    if let Some(window) = window.upgrade() {
-                        crate::platform::current().relayout_after_resize(window.upcast_ref());
-                        window.queue_draw();
+                    pending.set(false);
+                    let Some(window) = window.upgrade() else {
+                        return;
+                    };
+                    let Some(surface) = window.surface() else {
+                        return;
+                    };
+                    let size = (surface.width(), surface.height());
+                    if last.replace(size) == size {
+                        return;
                     }
+                    crate::platform::current().relayout_after_resize(window.upcast_ref());
+                    window.queue_draw();
                 });
             });
         }

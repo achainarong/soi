@@ -288,6 +288,14 @@ impl Platform for MacOs {
             if ns_window.is_null() {
                 return;
             }
+            // While the user drags the window's edge, GTK's layer sees each
+            // new size itself; redoing its tiles then only makes it flicker.
+            // `inLiveResize` returns a BOOL, one byte.
+            let in_live_resize: unsafe extern "C" fn(Id, Id) -> i8 =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            if in_live_resize(ns_window, selector(c"inLiveResize")) != 0 {
+                return;
+            }
             let view = send_id(ns_window, c"contentView");
             if view.is_null() {
                 return;
