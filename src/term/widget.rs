@@ -69,6 +69,8 @@ const BLINK_INTERVAL: Duration = Duration::from_millis(600);
 /// It stops blinking (and stays shown) this long after the last key, like
 /// GTK's own text fields, so an idle terminal doesn't redraw all the time.
 const BLINK_FOR: Duration = Duration::from_secs(15);
+/// How long the overlay scrollbar stays visible after a scroll or drag.
+const SCROLLBAR_FADE_AFTER: Duration = Duration::from_secs(1);
 
 fn spawn_permits() -> (async_channel::Sender<()>, async_channel::Receiver<()>) {
     thread_local! {
@@ -233,6 +235,16 @@ struct Inner {
     shaped: RefCell<Shaped>,
     /// Lines scrolled back from the bottom.
     view_offset: Cell<usize>,
+    /// Mirrors `view_offset` for the overlay scrollbar; its value runs the
+    /// other way (0 at the top of scrollback, max at the live bottom).
+    scrollbar: gtk::Adjustment,
+    /// Set while `sync_scrollbar` itself is changing `scrollbar`'s value, so
+    /// its `value-changed` handler knows not to treat that as a drag.
+    scrollbar_programmatic: Cell<bool>,
+    /// The scrollbar's own widget, faded in on a real scroll or drag (see
+    /// `flash_scrollbar`) and otherwise invisible, like a native overlay one.
+    scrollbar_widget: gtk::Scrollbar,
+    scrollbar_hide_timer: RefCell<Option<glib::SourceId>>,
     scroll_speed: Cell<f64>,
     image_paste_bridge: Cell<bool>,
     scroll_remainder: Cell<f64>,
@@ -290,6 +302,10 @@ struct Inner {
 #[derive(Clone)]
 pub struct TermView {
     area: TermArea,
+    /// Wraps `area` with the overlay scrollbar; what actually goes into the
+    /// pane layout (see `container`). `widget()` keeps returning `area`
+    /// itself, so focus and controllers are unaffected by this wrapping.
+    overlay: gtk::Overlay,
     inner: Rc<Inner>,
 }
 
@@ -328,6 +344,11 @@ impl TermView {
             env,
             input: String::new(),
         };
+        let scrollbar = gtk::Adjustment::new(0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+        let scrollbar_widget = gtk::Scrollbar::new(gtk::Orientation::Vertical, Some(&scrollbar));
+        scrollbar_widget.set_halign(gtk::Align::End);
+        scrollbar_widget.set_valign(gtk::Align::Fill);
+        scrollbar_widget.add_css_class("soi-term-scrollbar");
         let inner = Rc::new(Inner {
             area: area.downgrade(),
             term: RefCell::new(Term::new(80, 24, scrollback)),
@@ -347,6 +368,10 @@ impl TermView {
             look: RefCell::new(make_look(&area, theme)),
             shaped: RefCell::default(),
             view_offset: Cell::new(0),
+            scrollbar: scrollbar.clone(),
+            scrollbar_programmatic: Cell::new(false),
+            scrollbar_widget: scrollbar_widget.clone(),
+            scrollbar_hide_timer: RefCell::default(),
             scroll_speed: Cell::new(crate::settings::DEFAULT_SCROLL_SPEED),
             image_paste_bridge: Cell::new(
                 crate::settings::Settings::default().image_paste_bridge(),
@@ -395,11 +420,36 @@ impl TermView {
             Some(inner) => inner.screen_text(),
             None => Default::default(),
         });
-        Self { area, inner }
+
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&area));
+        overlay.add_overlay(&scrollbar_widget);
+        scrollbar.connect_value_changed({
+            let weak = Rc::downgrade(&inner);
+            move |adjustment| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.scrollbar_dragged(adjustment.value());
+                }
+            }
+        });
+        inner.sync_scrollbar();
+
+        Self {
+            area,
+            overlay,
+            inner,
+        }
     }
 
     pub fn widget(&self) -> &gtk::Widget {
         self.area.upcast_ref()
+    }
+
+    /// The widget to place in the pane layout: `widget()` plus its overlay
+    /// scrollbar. Everything else (focus, controllers, identity) keeps
+    /// using `widget()` itself.
+    pub fn container(&self) -> &gtk::Widget {
+        self.overlay.upcast_ref()
     }
 
     #[cfg(feature = "gui-tests")]
@@ -1487,9 +1537,58 @@ impl Inner {
     }
 
     fn queue_draw(&self) {
+        self.sync_scrollbar();
         if let Some(area) = self.area() {
             area.queue_draw();
         }
+    }
+
+    /// Keeps the overlay scrollbar's thumb matching `view_offset`: its value
+    /// runs the other way (0 at the top of scrollback, growing to the live
+    /// bottom), so a drag-free full screen of fresh output still slides the
+    /// thumb down like a normal scrollbar.
+    fn sync_scrollbar(&self) {
+        let (total, page) = {
+            let term = self.term.borrow();
+            (term.scrollback_len(), term.size().1.max(1))
+        };
+        let page = page as f64;
+        let value = total as f64 - self.view_offset.get().min(total) as f64;
+        self.scrollbar_programmatic.set(true);
+        self.scrollbar
+            .configure(value, 0.0, total as f64 + page, 1.0, page, page);
+        self.scrollbar_programmatic.set(false);
+    }
+
+    /// The user dragged the scrollbar (or clicked its track); jump there.
+    /// Ignored while `sync_scrollbar` itself is the one setting the value.
+    fn scrollbar_dragged(&self, value: f64) {
+        if self.scrollbar_programmatic.get() {
+            return;
+        }
+        self.flash_scrollbar();
+        let total = self.term.borrow().scrollback_len();
+        let offset = (total as f64 - value).round().clamp(0.0, total as f64) as usize;
+        if offset != self.view_offset.get() {
+            self.view_offset.set(offset);
+            self.queue_draw();
+        }
+    }
+
+    /// Fades the overlay scrollbar in, and schedules it to fade back out
+    /// after `SCROLLBAR_FADE_AFTER` of no further scrolling or dragging.
+    fn flash_scrollbar(&self) {
+        self.scrollbar_widget.add_css_class("visible");
+        if let Some(id) = self.scrollbar_hide_timer.take() {
+            id.remove();
+        }
+        let weak = self.scrollbar_widget.downgrade();
+        let id = glib::timeout_add_local_once(SCROLLBAR_FADE_AFTER, move || {
+            if let Some(widget) = weak.upgrade() {
+                widget.remove_css_class("visible");
+            }
+        });
+        self.scrollbar_hide_timer.replace(Some(id));
     }
 
     fn apply_look_to_term(&self) {
@@ -2125,6 +2224,7 @@ impl Inner {
     }
 
     fn scroll_view(&self, lines: isize) {
+        self.flash_scrollbar();
         let max = self.term.borrow().scrollback_len() as isize;
         let offset = (self.view_offset.get() as isize + lines).clamp(0, max);
         self.view_offset.set(offset as usize);

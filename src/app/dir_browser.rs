@@ -107,6 +107,7 @@ fn open(state: &App, tab: &Rc<Tab>) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
         .max_content_height(360)
+        .overlay_scrolling(false)
         .build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_width_request(420);

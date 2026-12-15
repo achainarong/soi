@@ -112,7 +112,7 @@ pub(in crate::app) fn add_command_tab(
     button.append(&progress);
     button.append(&close);
     info.strip.append(&button);
-    info.stack.add_child(terminal.widget());
+    info.stack.add_child(terminal.container());
 
     let tab = Rc::new(Tab {
         id,
@@ -383,7 +383,7 @@ pub(in crate::app) fn activate_tab(state: &App, pane: &gtk::Box, index: usize, f
         tabs.get(index).cloned()
     };
     if let Some(tab) = tab {
-        info.stack.set_visible_child(tab.terminal.widget());
+        info.stack.set_visible_child(tab.terminal.container());
         if focus {
             if let Some((workspace, ws)) = workspace_of(state, pane)
                 && let Some(main) = main_tab_of(&ws, pane)
@@ -445,7 +445,7 @@ pub(in crate::app) fn close_tab(state: &App, pane: &gtk::Box, tab: &Rc<Tab>) {
     let removed = info.tabs.borrow_mut().remove(index);
     remember_closed(state, &removed);
     info.strip.remove(&removed.button);
-    info.stack.remove(removed.terminal.widget());
+    info.stack.remove(removed.terminal.container());
     let active = info.active.get();
     let next = if index < active { active - 1 } else { active };
     update_tab_strip(&info);

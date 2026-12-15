@@ -110,6 +110,8 @@ row:hover .ws-close, row:selected .ws-close, .ws-close:focus-visible { opacity: 
 .agents-filters { margin: 0 8px 4px; }
 .agents-filters dropdown > button { padding: 2px 8px; min-height: 0; font-size: 0.8em; font-weight: normal; }
 .agents-clear { font-size: 0.8em; padding: 2px 8px; min-height: 0; }
+.soi-term-scrollbar { opacity: 0; transition: opacity 200ms ease; }
+.soi-term-scrollbar.visible, .soi-term-scrollbar:hover { opacity: 1; }
 ";
 
 // Linux signal numbers, used to save the session before quitting.
