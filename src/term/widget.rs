@@ -18,6 +18,7 @@ use super::boxdraw;
 use super::browse::{self, Action, Browse};
 use super::graphics::{Image, Placement};
 use super::keys::{self, Encoding, WordJumps};
+use super::launch_queue::{LaunchQueue, Slot};
 use super::links;
 use super::pty::{self, Event, Pty};
 use super::screen::{
@@ -72,16 +73,20 @@ const BLINK_FOR: Duration = Duration::from_secs(15);
 /// How long the overlay scrollbar stays visible after a scroll or drag.
 const SCROLLBAR_FADE_AFTER: Duration = Duration::from_secs(1);
 
-fn spawn_permits() -> (async_channel::Sender<()>, async_channel::Receiver<()>) {
+/// The longest a starting program holds its launch slot when it shows no
+/// prompt mark (no shell integration, or not a shell at all).
+const LAUNCH_SLOT_LIMIT: Duration = Duration::from_secs(4);
+
+/// The app's one launch queue: hidden terminals start a few at a time,
+/// about one per two cores, so their startup scripts don't starve the rest.
+fn launch_queue() -> Rc<LaunchQueue> {
     thread_local! {
-        static PERMITS: (async_channel::Sender<()>, async_channel::Receiver<()>) = {
-            let (send, receive) = async_channel::bounded(2);
-            let _ = send.try_send(());
-            let _ = send.try_send(());
-            (send, receive)
+        static QUEUE: Rc<LaunchQueue> = {
+            let cores = std::thread::available_parallelism().map_or(4, usize::from);
+            Rc::new(LaunchQueue::new((cores / 2).clamp(2, 4)))
         };
     }
-    PERMITS.with(Clone::clone)
+    QUEUE.with(Rc::clone)
 }
 
 /// Textures are a second copy of the pixels, independently of the
@@ -227,6 +232,10 @@ struct Inner {
     reloading: Cell<bool>,
     process_generation: Cell<u64>,
     starting: Cell<bool>,
+    /// Held from just before the program starts until it is ready: its
+    /// first prompt mark after the count kept here, its exit, or
+    /// `LAUNCH_SLOT_LIMIT`.
+    launch_slot: RefCell<Option<(Slot, u64)>>,
     pending_input: RefCell<Vec<u8>>,
     restore_pending: Cell<bool>,
     resume_pending: Cell<bool>,
@@ -244,7 +253,9 @@ struct Inner {
     /// The scrollbar's own widget, faded in on a real scroll or drag (see
     /// `flash_scrollbar`) and otherwise invisible, like a native overlay one.
     scrollbar_widget: gtk::Scrollbar,
-    scrollbar_hide_timer: RefCell<Option<glib::SourceId>>,
+    /// Shared with the timer, which clears it when it fires: removing a
+    /// source that already ran panics.
+    scrollbar_hide_timer: Rc<RefCell<Option<glib::SourceId>>>,
     scroll_speed: Cell<f64>,
     image_paste_bridge: Cell<bool>,
     scroll_remainder: Cell<f64>,
@@ -328,6 +339,8 @@ impl TermView {
     ) -> Self {
         let area = TermArea::default();
         area.add_css_class("soi-terminal");
+        // A terminal waiting to start goes first once it's on screen.
+        area.connect_map(|_| launch_queue().poke());
         let im = gtk::IMMulticontext::new();
         im.set_client_widget(Some(&area));
         let mut env: Vec<(String, String)> = env
@@ -361,6 +374,7 @@ impl TermView {
             reloading: Cell::new(false),
             process_generation: Cell::new(0),
             starting: Cell::new(false),
+            launch_slot: RefCell::default(),
             pending_input: RefCell::default(),
             restore_pending: Cell::new(false),
             resume_pending: Cell::new(false),
@@ -371,7 +385,7 @@ impl TermView {
             scrollbar: scrollbar.clone(),
             scrollbar_programmatic: Cell::new(false),
             scrollbar_widget: scrollbar_widget.clone(),
-            scrollbar_hide_timer: RefCell::default(),
+            scrollbar_hide_timer: Rc::default(),
             scroll_speed: Cell::new(crate::settings::DEFAULT_SCROLL_SPEED),
             image_paste_bridge: Cell::new(
                 crate::settings::Settings::default().image_paste_bridge(),
@@ -1536,6 +1550,29 @@ impl Inner {
         self.area.upgrade()
     }
 
+    /// Keeps `slot` until the program shows a prompt, exits, or has had
+    /// `LAUNCH_SLOT_LIMIT`; output from before it started doesn't count.
+    fn hold_launch_slot(self: &Rc<Self>, slot: Slot) {
+        let marks = self.term.borrow().prompt_marks();
+        self.launch_slot.replace(Some((slot, marks)));
+        let generation = self.process_generation.get().wrapping_add(1);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(LAUNCH_SLOT_LIMIT, move || {
+            if let Some(inner) = weak.upgrade()
+                && inner.process_generation.get() == generation
+            {
+                inner.launch_slot.take();
+            }
+        });
+    }
+
+    fn release_launch_slot_at_prompt(&self) {
+        let held = self.launch_slot.borrow().as_ref().map(|(_, marks)| *marks);
+        if held.is_some_and(|marks| self.term.borrow().prompt_marks() > marks) {
+            self.launch_slot.take();
+        }
+    }
+
     fn queue_draw(&self) {
         self.sync_scrollbar();
         if let Some(area) = self.area() {
@@ -1583,7 +1620,11 @@ impl Inner {
             id.remove();
         }
         let weak = self.scrollbar_widget.downgrade();
+        let timer = Rc::downgrade(&self.scrollbar_hide_timer);
         let id = glib::timeout_add_local_once(SCROLLBAR_FADE_AFTER, move || {
+            if let Some(timer) = timer.upgrade() {
+                timer.take();
+            }
             if let Some(widget) = weak.upgrade() {
                 widget.remove_css_class("visible");
             }
@@ -1962,11 +2003,17 @@ impl Inner {
         let delay = self.spawn_delay.get();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            // Bound process-creation workers even when many hidden tabs resume.
-            let permits = spawn_permits();
-            let Ok(()) = permits.1.recv().await else {
-                return;
-            };
+            // Many restored tabs: the ones on screen first, the rest a few
+            // at a time (see launch_queue).
+            let visible = weak.clone();
+            let slot = launch_queue()
+                .acquire(move || {
+                    visible
+                        .upgrade()
+                        .and_then(|inner| inner.area())
+                        .is_some_and(|area| area.is_mapped())
+                })
+                .await;
             let live = weak.upgrade().is_some_and(|inner| {
                 let live = inner.area().is_some_and(|area| area.root().is_some());
                 if !live {
@@ -1976,7 +2023,6 @@ impl Inner {
                 live
             });
             if !live {
-                let _ = permits.0.try_send(());
                 return;
             }
             let program = request.argv.first().cloned().unwrap_or_default();
@@ -1991,7 +2037,6 @@ impl Inner {
                 pty::spawn(&request.argv, &request.cwd, &env, size)
             })
             .await;
-            let _ = permits.0.try_send(());
             let Some(inner) = weak.upgrade() else { return };
             inner.starting.set(false);
             if inner.area().is_none_or(|area| area.root().is_none()) {
@@ -2000,6 +2045,9 @@ impl Inner {
             }
             let result =
                 result.unwrap_or_else(|_| Err("process launcher stopped unexpectedly".into()));
+            if result.is_ok() {
+                inner.hold_launch_slot(slot);
+            }
             inner.started(result, &program);
         });
     }
@@ -2052,6 +2100,7 @@ impl Inner {
                             crate::log::if_slow("terminal output", started);
                         }
                         if exited {
+                            inner.launch_slot.take();
                             if let Some(request) = inner.shell_after_stop.take() {
                                 inner.pty.take();
                                 inner.program.take();
@@ -2111,6 +2160,7 @@ impl Inner {
                 term.alt_active() != alt,
             )
         };
+        self.release_launch_slot_at_prompt();
         // Like xterm: a selection belongs to the screen it was made on, so a
         // full-screen program (an agent, an editor) starts without one.
         if switched && self.browse.borrow().is_none() {

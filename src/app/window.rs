@@ -699,6 +699,9 @@ pub(super) fn snap_window(state: &App, snap: Snap) {
 /// the one it last chose and so puts the old size back; answer with the
 /// size it has now instead. Only where the surface is just the window,
 /// without client-side shadows around it.
+///
+/// After any size change, lets the platform fix up what GTK's backend
+/// doesn't redo itself (`Platform::relayout_after_resize`), then redraws.
 fn keep_outside_size(window: &gtk::ApplicationWindow) {
     if !crate::platform::current().surface_is_window() {
         return;
@@ -708,6 +711,18 @@ fn keep_outside_size(window: &gtk::ApplicationWindow) {
         let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() else {
             return;
         };
+        for property in ["width", "height"] {
+            let window = window.downgrade();
+            toplevel.connect_notify_local(Some(property), move |_, _| {
+                let window = window.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(window) = window.upgrade() {
+                        crate::platform::current().relayout_after_resize(window.upcast_ref());
+                        window.queue_draw();
+                    }
+                });
+            });
+        }
         let window = window.downgrade();
         toplevel.connect_compute_size(move |toplevel, size| {
             // Before it's shown, the window gets the size GTK chooses.

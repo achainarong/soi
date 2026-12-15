@@ -269,6 +269,45 @@ impl Platform for MacOs {
         true
     }
 
+    /// GTK's macOS layer (`GdkMacosLayer`) splits the window into tiles,
+    /// and lays them out again only when its own `setFrame:` sees a new
+    /// size. When a tool like Rectangle resizes the window, AppKit can
+    /// resize that layer itself first: GTK then keeps the old tiles and
+    /// shows every frame only in the old size, the desktop beside it, until
+    /// something else makes it lay them out again. Setting a different
+    /// frame and then the right one again makes it do that now.
+    fn relayout_after_resize(&self, window: &gtk::Window) {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        // SAFETY: as in `snap_window`; `contentView` returns an NSView,
+        // `layer` a CALayer or nil, `frame` an NSRect, and `setFrame:` on
+        // a CALayer takes a CGRect, which has the same layout.
+        unsafe {
+            let ns_window = gdk_macos_surface_get_native_window(surface.as_ptr().cast());
+            if ns_window.is_null() {
+                return;
+            }
+            let view = send_id(ns_window, c"contentView");
+            if view.is_null() {
+                return;
+            }
+            let layer = send_id(view, c"layer");
+            if layer.is_null() {
+                return;
+            }
+            let frame = send_rect(layer, c"frame");
+            let set_frame: unsafe extern "C" fn(Id, Id, NsRect) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let other = NsRect {
+                width: frame.width + 1.0,
+                ..frame
+            };
+            set_frame(layer, selector(c"setFrame:"), other);
+            set_frame(layer, selector(c"setFrame:"), frame);
+        }
+    }
+
     /// GTK draws no shadows around macOS windows; the system does.
     fn surface_is_window(&self) -> bool {
         true

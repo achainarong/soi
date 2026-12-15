@@ -328,6 +328,8 @@ pub struct Term {
     /// that changed since last asked.
     progress: Option<Progress>,
     progress_changed: bool,
+    /// Prompt starts (OSC 133;A) seen so far, saved output included.
+    prompt_marks: u64,
     /// The shell's folder as it reported it (OSC 7): host and path.
     reported_cwd: Option<(String, String)>,
     /// A Sixel image arriving (DCS q).
@@ -544,6 +546,7 @@ impl Term {
             sixel: None,
             progress: None,
             progress_changed: false,
+            prompt_marks: 0,
         }
     }
 
@@ -1971,6 +1974,7 @@ impl Term {
         let here = (self.scrolled_off + self.cursor.row as i64, self.cursor.col);
         match mark {
             Some(b'A') => {
+                self.prompt_marks += 1;
                 // A prompt without D before it: the last command ended here.
                 self.end_command(here, None);
                 if self.prompts.back().map(|c| c.prompt) != Some(here.0) {
@@ -2046,6 +2050,12 @@ impl Term {
             self.progress = progress;
             self.progress_changed = true;
         }
+    }
+
+    /// How many prompt starts (OSC 133;A) were seen: it goes up once the
+    /// shell has finished starting and shows its prompt.
+    pub fn prompt_marks(&self) -> u64 {
+        self.prompt_marks
     }
 
     /// The program's progress, if it changed since the last call.

@@ -11,6 +11,7 @@ mod browse;
 mod file_drop;
 mod graphics;
 mod keys;
+mod launch_queue;
 mod links;
 mod pty;
 mod screen;
