@@ -316,6 +316,43 @@ impl Platform for MacOs {
         }
     }
 
+    /// GTK looks for text copied elsewhere only when it lists the windows
+    /// anew, after another one came to the front
+    /// (`_gdk_macos_display_get_surfaces`). Until then it pastes what it
+    /// had, missing what `pbcopy`, an agent or a clipboard manager copied
+    /// while soi stayed in front. Telling it that its window came to the
+    /// front, as it is already, drops the list; asking what is under the
+    /// pointer makes a new one. Without a change elsewhere, GTK keeps what
+    /// it has.
+    fn refresh_clipboard(&self, window: &gtk::Window) {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        let Some(pointer) = gtk::prelude::WidgetExt::display(window)
+            .default_seat()
+            .and_then(|seat| seat.pointer())
+        else {
+            return;
+        };
+        // SAFETY: as in `snap_window`; GTK's NSWindow is its own delegate
+        // and implements `windowDidBecomeMain:`, which takes a notification
+        // (unused, so nil) and returns nothing.
+        unsafe {
+            let ns_window = gdk_macos_surface_get_native_window(surface.as_ptr().cast());
+            if ns_window.is_null() {
+                return;
+            }
+            let became_main: unsafe extern "C" fn(Id, Id, Id) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            became_main(
+                ns_window,
+                selector(c"windowDidBecomeMain:"),
+                std::ptr::null_mut(),
+            );
+        }
+        pointer.surface_at_position();
+    }
+
     /// GTK draws no shadows around macOS windows; the system does.
     fn surface_is_window(&self) -> bool {
         true

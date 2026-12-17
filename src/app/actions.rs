@@ -273,6 +273,12 @@ pub(super) fn install_shortcuts(state: &App) {
                 let edits = edits_text(keyval, mods) || matches!(id, "copy" | "cut" | "paste");
                 let action = gtk::CallbackAction::new(move |window, _| {
                     if edits && editing_text(window) {
+                        // The text field pastes by itself.
+                        if id == "paste"
+                            && let Some(window) = window.downcast_ref::<gtk::Window>()
+                        {
+                            crate::platform::current().refresh_clipboard(window);
+                        }
                         return glib::Propagation::Proceed;
                     }
                     if let Some(state) = weak.upgrade() {

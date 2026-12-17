@@ -73,6 +73,10 @@ const BLINK_FOR: Duration = Duration::from_secs(15);
 /// How long the overlay scrollbar stays visible after a scroll or drag.
 const SCROLLBAR_FADE_AFTER: Duration = Duration::from_secs(1);
 
+/// How close to the terminal's right edge the pointer shows the overlay
+/// scrollbar, in pixels: a little wider than the scrollbar itself.
+const SCROLLBAR_HOVER_ZONE: f64 = 16.0;
+
 /// The longest a starting program holds its launch slot when it shows no
 /// prompt mark (no shell integration, or not a shell at all).
 const LAUNCH_SLOT_LIMIT: Duration = Duration::from_secs(4);
@@ -256,6 +260,9 @@ struct Inner {
     /// Shared with the timer, which clears it when it fires: removing a
     /// source that already ran panics.
     scrollbar_hide_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    /// Whether the pointer is by the right edge, where the scrollbar is: it
+    /// stays shown meanwhile. Shared with the hide timer.
+    scrollbar_hovered: Rc<Cell<bool>>,
     scroll_speed: Cell<f64>,
     image_paste_bridge: Cell<bool>,
     scroll_remainder: Cell<f64>,
@@ -386,6 +393,7 @@ impl TermView {
             scrollbar_programmatic: Cell::new(false),
             scrollbar_widget: scrollbar_widget.clone(),
             scrollbar_hide_timer: Rc::default(),
+            scrollbar_hovered: Rc::default(),
             scroll_speed: Cell::new(crate::settings::DEFAULT_SCROLL_SPEED),
             image_paste_bridge: Cell::new(
                 crate::settings::Settings::default().image_paste_bridge(),
@@ -438,6 +446,23 @@ impl TermView {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&area));
         overlay.add_overlay(&scrollbar_widget);
+        // A transparent widget gets no :hover, so the overlay watches for
+        // the pointer by the edge instead.
+        let motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(&inner);
+        motion.connect_motion(move |controller, x, _| {
+            if let Some(inner) = weak.upgrade() {
+                let width = controller.widget().map_or(0, |w| w.width()) as f64;
+                inner.hover_scrollbar(x >= width - SCROLLBAR_HOVER_ZONE);
+            }
+        });
+        let weak = Rc::downgrade(&inner);
+        motion.connect_leave(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.hover_scrollbar(false);
+            }
+        });
+        overlay.add_controller(motion);
         scrollbar.connect_value_changed({
             let weak = Rc::downgrade(&inner);
             move |adjustment| {
@@ -886,6 +911,9 @@ impl TermView {
     pub fn paste_clipboard(&self) {
         if !self.has_terminal_focus() || self.inner.exited.get() {
             return;
+        }
+        if let Some(window) = self.area.root().and_downcast::<gtk::Window>() {
+            crate::platform::current().refresh_clipboard(&window);
         }
         let clipboard = self.area.clipboard();
         let formats = clipboard.formats();
@@ -1633,15 +1661,37 @@ impl Inner {
         }
         let weak = self.scrollbar_widget.downgrade();
         let timer = Rc::downgrade(&self.scrollbar_hide_timer);
+        let hovered = Rc::downgrade(&self.scrollbar_hovered);
         let id = glib::timeout_add_local_once(SCROLLBAR_FADE_AFTER, move || {
             if let Some(timer) = timer.upgrade() {
                 timer.take();
+            }
+            if hovered.upgrade().is_some_and(|hovered| hovered.get()) {
+                return;
             }
             if let Some(widget) = weak.upgrade() {
                 widget.remove_css_class("visible");
             }
         });
         self.scrollbar_hide_timer.replace(Some(id));
+    }
+
+    /// The pointer came to the right edge (`near`) or left it: show the
+    /// scrollbar while it's there, when there is something to scroll, and
+    /// fade it out as after a scroll once it's gone.
+    fn hover_scrollbar(&self, near: bool) {
+        let near = near && self.term.borrow().scrollback_len() > 0;
+        if self.scrollbar_hovered.replace(near) == near {
+            return;
+        }
+        if near {
+            self.scrollbar_widget.add_css_class("visible");
+            if let Some(id) = self.scrollbar_hide_timer.take() {
+                id.remove();
+            }
+        } else {
+            self.flash_scrollbar();
+        }
     }
 
     fn apply_look_to_term(&self) {

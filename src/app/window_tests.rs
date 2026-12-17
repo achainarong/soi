@@ -42,6 +42,7 @@ checks![
     tasks_menu_items_show_their_shortcuts,
     image_paste_setting_updates_existing_and_new_terminals,
     image_paste_dispatch_is_local_and_preserves_text,
+    paste_takes_what_another_program_copied_meanwhile,
     clipboard_shortcuts_respect_editable_focus_and_overrides,
     terminal_link_pointer_ownership_and_targets,
     workspace_menu_starts_a_task_in_place,
@@ -1795,6 +1796,49 @@ fn shortcut_for(state: &App, accel: &str) -> Option<gtk::Shortcut> {
                 .and_downcast::<gtk::KeyvalTrigger>()
                 .is_some_and(|trigger| trigger.keyval() == key && trigger.modifiers() == mods)
         })
+}
+
+/// Another program copies while soi stays in front, as `pbcopy` in one of
+/// its terminals does. Overwrites the clipboard of whoever runs the tests.
+fn paste_takes_what_another_program_copied_meanwhile() {
+    isolated("paste_takes_what_another_program_copied_meanwhile", || {
+        use std::io::Write;
+        // Elsewhere GTK hears of changes from the display server.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let (_app, shared) = application();
+        let state = new_window(&shared, None, true);
+        let terminal = current_terminal(&state).unwrap();
+        wait_until(|| terminal.pid().is_some());
+        terminal.widget().grab_focus();
+        assert!(terminal.has_terminal_focus());
+        let sent = terminal.capture_input_for_test();
+        terminal.widget().clipboard().set_text("old");
+        for text in ["new", "newer"] {
+            let mut copy = std::process::Command::new("/usr/bin/pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            copy.stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+            assert!(copy.wait().unwrap().success());
+            run_action(&state, "paste");
+            wait_until(|| !sent.borrow().is_empty());
+            assert_eq!(&*sent.borrow(), text.as_bytes());
+            sent.borrow_mut().clear();
+        }
+        // What soi copies itself still pastes.
+        terminal.widget().clipboard().set_text("own");
+        run_action(&state, "paste");
+        wait_until(|| !sent.borrow().is_empty());
+        assert_eq!(&*sent.borrow(), b"own");
+        state.close_confirmed.set(true);
+        state.window.close();
+    });
 }
 
 fn clipboard_shortcuts_respect_editable_focus_and_overrides() {

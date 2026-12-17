@@ -94,6 +94,10 @@ pub trait Platform: Sync {
     /// what GTK's backend doesn't redo itself.
     fn relayout_after_resize(&self, _window: &gtk::Window) {}
 
+    /// Called before pasting in `window`, which has the focus, for what
+    /// GTK's backend doesn't notice itself: text other programs copied.
+    fn refresh_clipboard(&self, _window: &gtk::Window) {}
+
     /// Whether a window's GDK surface is just the window, so its size is
     /// the window's: not with client-side shadows around it, as on Linux.
     fn surface_is_window(&self) -> bool {
